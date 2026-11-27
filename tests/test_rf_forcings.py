@@ -1,11 +1,18 @@
-"""Unit tests for messe.reconstructor_forecaster.forcings: TOA insolation and cell position."""
+"""Unit tests for messe.reconstructor_forecaster.forcings: TOA insolation, cell
+position, and the static forcings of a patch."""
 
 import datetime
+import types
 
 import numpy as np
 import torch
 
-from messe.reconstructor_forecaster.forcings import cell_position, toa_insolation
+from messe.reconstructor_forecaster.config import STATIC_COLUMNS
+from messe.reconstructor_forecaster.forcings import cell_position, static_forcings, surface_height, toa_insolation
+from messe.reconstructor_forecaster.icon_tokenizer import IconTokenizer
+from icosahedron import icosahedral_mgrid
+from test_icon_tokenizer import _comin_cells
+from thread_comm import run_ranks
 
 
 # ----------------------------------------------------------------------------
@@ -65,3 +72,49 @@ def test_cell_position_global_mean_is_zero_and_std_one_over_sqrt3():
     std = np.sqrt((position**2 * weights).sum(axis=0) / weights.sum() - mean**2)
     np.testing.assert_allclose(mean, 0, atol=1e-3)
     np.testing.assert_allclose(std, 1 / np.sqrt(3), atol=2e-3)
+
+
+# ----------------------------------------------------------------------------
+# surface_height, static_forcings
+# ----------------------------------------------------------------------------
+
+
+def test_surface_height_is_the_lowest_half_level_in_comin_row_order():
+    nproma, nlevp1, nblks, ncells = 3, 4, 2, 5
+    hhl = np.arange(nproma * nlevp1 * nblks, dtype=float).reshape(nproma, nlevp1, nblks, order="F")
+    cells = types.SimpleNamespace(hhl=hhl, ncells=ncells)
+    np.testing.assert_array_equal(surface_height(cells), [hhl[c % nproma, -1, c // nproma] for c in range(ncells)])
+
+
+def test_static_forcings_are_the_columns_of_each_static_on_the_patch():
+    size = 3
+    ml_grid = icosahedral_mgrid(n_zooms=3, n_levels=3)
+    n_tokens, n_fine = len(ml_grid[0]["coords"]), len(ml_grid[-1]["coords"])
+    rng = np.random.default_rng(2)
+    orography = rng.uniform(0, 5000, n_fine)  # in ICON order
+    rank_of_icon_cell = np.repeat(np.arange(n_tokens) * size // n_tokens, 16)
+    ranks = []
+    for r in range(size):
+        owned = np.flatnonzero(rank_of_icon_cell == r)
+        halo = rng.choice(np.flatnonzero(rank_of_icon_cell != r), 10, replace=False)
+        cells, local = _comin_cells(owned, halo, n_fine, nproma=100, rng=rng)
+        hhl = np.zeros((100, 5, cells.decomp_domain.shape[1]))
+        surface = np.zeros(hhl[:, -1].size)
+        surface[: len(local)] = orography[local]
+        hhl[:, -1] = surface.reshape(hhl[:, -1].shape, order="F")
+        cells.hhl = hhl
+        ranks.append(cells)
+
+    def rank_fn(comm):
+        cells, cpu = ranks[comm.Get_rank()], torch.device("cpu")
+        tokenizer = IconTokenizer.build(comm, cells, ml_grid, [4, 5, 6], ghost_rings=True, device=cpu)
+        return tokenizer, static_forcings(list(STATIC_COLUMNS), tokenizer, cells, cpu), static_forcings([], tokenizer, cells, cpu)
+
+    for tokenizer, static, none in run_ranks(size, rank_fn):
+        assert static.shape == (len(tokenizer.ml_ids), sum(len(columns) for columns in STATIC_COLUMNS.values()))
+        assert static.dtype == torch.float32
+        torch.testing.assert_close(static[:, 0], torch.from_numpy(orography[tokenizer.icon_ids]).float())
+        lon, lat = tokenizer.mgrids[-1]["coords"].T
+        torch.testing.assert_close(static[:, 1:4], cell_position(lon, lat).float())
+        torch.testing.assert_close(static[:, 4:], tokenizer.mgrids[0]["frame_direction"].repeat_interleave(16, dim=0))
+        assert none.shape == (len(tokenizer.ml_ids), 0)

@@ -47,7 +47,6 @@ def test_repository_config_builds_the_models(path):
         patch_mgrid(globe, backbone),
         levels,
         config.grid.latent_level,
-        1,
         n_owned=len(owned),
         device=torch.device("cpu"),
         **config.trainer_kwargs(config.run.sample_seconds),
@@ -59,7 +58,7 @@ def test_repository_config_builds_the_models(path):
 
 def test_model_times_become_sample_steps_and_forcing_names_become_columns(tmp_path):
     def change(raw):
-        raw["forcings"].update(icon_fields=["a", "b"], insolation=True, statics=["c"], reconstructor=["a", "c"])
+        raw["forcings"].update(icon_fields=["a", "b"], insolation=True, statics=["orography"], reconstructor=["a", "orography"])
         raw["reconstructor"]["lr_warmup_seconds"] = 3000
         raw["forecaster"].update(replay_seconds=6000, replay_warmup_seconds=1200)
 
@@ -68,21 +67,21 @@ def test_model_times_become_sample_steps_and_forcing_names_become_columns(tmp_pa
     assert kwargs["n_forcings"] == 4 and kwargs["reconstructor_forcings"] == [0, 3]
 
 
-def test_position_adds_three_columns_after_the_statics(tmp_path):
+def test_position_adds_three_columns_in_the_order_of_the_statics(tmp_path):
     def change(raw):
         raw["forcings"].update(
-            icon_fields=["a"], insolation=True, statics=["c"], position=True, reconstructor=["a", "c", *POSITION_NAMES]
+            icon_fields=["a"], insolation=True, statics=["orography", "position"], reconstructor=["a", "orography", *POSITION_NAMES]
         )
 
     config = load_config(_write(tmp_path, change))
-    assert config.forcings.names == ["a", "insolation", "c", "cos_lat_cos_lon", "cos_lat_sin_lon", "sin_lat"]
+    assert config.forcings.names == ["a", "insolation", "orography", "cos_lat_cos_lon", "cos_lat_sin_lon", "sin_lat"]
     kwargs = config.trainer_kwargs(600.0)
     assert kwargs["n_forcings"] == 6 and kwargs["reconstructor_forcings"] == [0, 2, 3, 4, 5]
 
 
-def test_orientation_adds_two_columns_last(tmp_path):
+def test_orientation_adds_two_columns(tmp_path):
     def change(raw):
-        raw["forcings"].update(icon_fields=["a"], insolation=False, statics=[], position=True, orientation=True, reconstructor=ORIENTATION_NAMES)
+        raw["forcings"].update(icon_fields=["a"], insolation=False, statics=["position", "orientation"], reconstructor=ORIENTATION_NAMES)
 
     config = load_config(_write(tmp_path, change))
     assert config.forcings.names == ["a", *POSITION_NAMES, "frame_north", "frame_east"]
@@ -91,7 +90,7 @@ def test_orientation_adds_two_columns_last(tmp_path):
 
 def test_neighbours_config_differs_from_the_default_only_by_the_new_switches():
     default, neighbours = load_config(REPO_CONFIG), load_config(NEIGHBOURS_CONFIG)
-    assert neighbours.grid.ghost_rings == 1 and neighbours.forcings.orientation
+    assert neighbours.grid.ghost_rings == 1 and "orientation" in neighbours.forcings.statics
     assert neighbours.reconstructor.token_overlap_space and neighbours.forecaster.token_overlap_space
     assert neighbours.forcings.reconstructor == default.forcings.reconstructor + ORIENTATION_NAMES
     kwargs = neighbours.trainer_kwargs(600.0)
@@ -114,9 +113,9 @@ def test_local_configs_differ_from_neighbours_by_the_attention_and_the_position(
     assert local.trainer_kwargs(600.0)["reconstructor_attention"] == "local"
     assert replace(local, reconstructor=neighbours.reconstructor) == neighbours
     # The position run: the lon_lat branch's three columns, in both models.
-    assert local_pos.forcings.position and not local.forcings.position
+    assert "position" in local_pos.forcings.statics and "position" not in local.forcings.statics
     assert local_pos.forcings.names == local.forcings.names[:4] + POSITION_NAMES + ORIENTATION_NAMES
-    assert local_pos.forcings.reconstructor == ["ts_wtr", "sic", "oromea", *POSITION_NAMES, *ORIENTATION_NAMES]
+    assert local_pos.forcings.reconstructor == ["ts_wtr", "sic", "orography", *POSITION_NAMES, *ORIENTATION_NAMES]
     assert replace(local_pos, forcings=local.forcings) == local
     assert all(load_config(p).reconstructor.attention == "global" for p in (REPO_CONFIG, LON_LAT_CONFIG))
 
@@ -150,7 +149,7 @@ def test_memory_config_differs_from_local_t3_by_the_context_and_the_memory():
 
 def test_lon_lat_config_differs_from_the_default_only_by_the_position():
     default, lon_lat = load_config(REPO_CONFIG), load_config(LON_LAT_CONFIG)
-    assert lon_lat.forcings.position and not default.forcings.position
+    assert lon_lat.forcings.statics == ["orography", "position"] and default.forcings.statics == ["orography"]
     assert lon_lat.forcings.reconstructor == default.forcings.reconstructor + POSITION_NAMES
     assert replace(lon_lat, forcings=default.forcings) == default
 
@@ -160,8 +159,9 @@ def test_lon_lat_config_differs_from_the_default_only_by_the_position():
     [
         (lambda raw: raw["reconstructor"].update(lr_recon=1e-3), "unknown keys \\['lr_recon'\\]"),
         (lambda raw: raw["forecaster"].pop("n_context"), "missing keys \\['n_context'\\]"),
-        (lambda raw: raw["forcings"].pop("position"), "missing keys \\['position'\\]"),
-        (lambda raw: raw["forcings"].update(reconstructor=["sin_lat"]), "forcings.reconstructor"),  # position: false
+        (lambda raw: raw["forcings"].update(statics=["oromea"]), "forcings.statics: not among"),
+        (lambda raw: raw["forcings"].update(position=True), "unknown keys \\['position'\\]"),
+        (lambda raw: raw["forcings"].update(reconstructor=["sin_lat"]), "forcings.reconstructor"),  # no position
         (lambda raw: raw.update(extra={}), "unknown sections \\['extra'\\]"),
         (lambda raw: raw.pop("blocks"), "missing sections \\['blocks'\\]"),
         (lambda raw: raw["forcings"].update(reconstructor=["sst"]), "forcings.reconstructor"),

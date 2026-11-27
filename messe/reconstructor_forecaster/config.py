@@ -13,13 +13,15 @@ from typing import Dict, List, Optional
 
 import yaml
 
-# Columns of forcings.position: the cell centre as a unit vector on the sphere,
+# Columns of the static forcing "position": the cell centre as a unit vector on the sphere,
 # reconstructor_forecaster.forcings.cell_position. Horizontal position only; sin_lat is latitude, not height.
 POSITION_NAMES = ["cos_lat_cos_lon", "cos_lat_sin_lon", "sin_lat"]
-# Columns of forcings.orientation: which way the backbone cell of a cell is turned, as the north
+# Columns of the static forcing "orientation": which way the backbone cell of a cell is turned, as the north
 # and east component of the unit direction from its centre to its corner A (icon_grid.py).
 # About (1, 0) for a triangle pointing north, (-1, 0) for one pointing south.
 ORIENTATION_NAMES = ["frame_north", "frame_east"]
+# forcings.statics -> their columns; reconstructor_forecaster.forcings.static_forcings builds them.
+STATIC_COLUMNS = {"orography": ["orography"], "position": POSITION_NAMES, "orientation": ORIENTATION_NAMES}
 
 
 @dataclass(frozen=True)
@@ -44,16 +46,13 @@ class Forcings:
     icon_fields: List[str]
     insolation: bool
     statics: List[str]
-    static_file: str
-    position: bool
-    orientation: bool
     reconstructor: List[str]
 
     @property
     def names(self) -> List[str]:
         """All forcings in column order; the forecaster gets all of them."""
-        computed = ["insolation"] * self.insolation + self.statics
-        return self.icon_fields + computed + POSITION_NAMES * self.position + ORIENTATION_NAMES * self.orientation
+        static_columns = [column for static in self.statics for column in STATIC_COLUMNS[static]]
+        return self.icon_fields + ["insolation"] * self.insolation + static_columns
 
 
 @dataclass(frozen=True)
@@ -110,6 +109,9 @@ class Config:
     forecaster: Forecaster
 
     def __post_init__(self):
+        unknown = set(self.forcings.statics) - set(STATIC_COLUMNS)
+        if unknown:
+            raise ValueError(f"forcings.statics: not among {list(STATIC_COLUMNS)}: {sorted(unknown)}")
         unknown = set(self.forcings.reconstructor) - set(self.forcings.names)
         if unknown:
             raise ValueError(f"forcings.reconstructor: not among {self.forcings.names}: {sorted(unknown)}")

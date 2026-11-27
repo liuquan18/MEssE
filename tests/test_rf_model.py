@@ -12,6 +12,7 @@ import torch
 
 from messe.reconstructor_forecaster.model import ReplayBuffer, OnlineReconstructorForecaster, Window, autoencoder_configs, _BlockConfigs
 from messe.common_utils.nested_grid import ghost_cells, patch_mgrid
+from messe.reconstructor_forecaster.icon_tokenizer import join_levels, level_means, split_levels
 from icosahedron import icosahedral_mgrid
 from test_nested_grid import synthetic_global_mgrid
 
@@ -20,6 +21,20 @@ N_FORCINGS, RECONSTRUCTOR_FORCINGS = 2, [0]
 T0, DT = 1.78e9, 600.0
 N_BACKBONE = 10
 N_FINE = N_BACKBONE * 4**4
+ZOOMS = [level - LEVELS[0] for level in LEVELS]
+
+
+def _levels(x):
+    return split_levels(x, ZOOMS)
+
+
+def _means(h):
+    return level_means(h, ZOOMS)
+
+
+def _field_of(increment):
+    """The increment levels as a field, None while the context fills."""
+    return None if increment is None else join_levels(increment, ZOOMS)
 
 
 def _trainer(n_forcings=N_FORCINGS, **kwargs):
@@ -29,7 +44,7 @@ def _trainer(n_forcings=N_FORCINGS, **kwargs):
                   hidden_dim=16, embed_dim=8, n_blocks=1, n_forecaster_blocks=1, n_forcings=n_forcings,
                   reconstructor_forcings=RECONSTRUCTOR_FORCINGS[:n_forcings])
     config.update(kwargs)
-    return OnlineReconstructorForecaster(mgrids, LEVELS, LATENT_LEVEL, NLEV, **config)
+    return OnlineReconstructorForecaster(mgrids, LEVELS, LATENT_LEVEL, **config)
 
 
 def _field(k):
@@ -45,39 +60,13 @@ def _forcings(k, n_forcings=N_FORCINGS):
 def _train(trainer, n_steps, n_forcings=N_FORCINGS):
     """``n_steps`` sample steps; returns the stats of the last one."""
     for k in range(n_steps):
-        stats = trainer.train_step(_field(k), _forcings(k, n_forcings), T0 + k * DT)
+        stats = trainer.train_step(_levels(_field(k)), _means(_forcings(k, n_forcings)), T0 + k * DT)
     return stats
 
 
 def _predict(trainer, k, n_forcings=N_FORCINGS):
     """The increment to sample step k, with the forcings of step k."""
-    return trainer.predict_increment(T0 + k * DT, _forcings(k, n_forcings))
-
-
-def test_levels_are_backbone_mean_plus_zero_mean_residuals_and_invert_exactly():
-    model = _trainer().model
-    x = _field(0)
-    x_copy = x.clone()
-    levels = model.to_levels(x)
-    assert torch.equal(x, x_copy)  # input untouched (encode_zooms works in place)
-    assert sorted(levels) == [0, 2, 3, 4]
-    assert torch.allclose(levels[0][0, 0, 0, :, 0, 0], x.reshape(N_BACKBONE, -1).mean(dim=1), atol=1e-6)
-    for parent, zoom in [(0, 2), (2, 3), (3, 4)]:
-        residual = levels[zoom].reshape(-1, 4 ** (zoom - parent))
-        assert torch.allclose(residual.mean(dim=1), torch.zeros(1), atol=1e-5)
-    assert torch.allclose(model.to_field(levels), x, atol=1e-5)
-
-
-def test_forcing_levels_are_the_means_over_each_zooms_cells():
-    model = _trainer().model
-    h = _forcings(0)
-    levels = model.forcing_levels(h)
-    assert sorted(levels) == [0, 2, 3, 4]
-    for zoom, f in levels.items():
-        assert f.shape == (1, 1, N_BACKBONE * 4**zoom, N_FORCINGS)
-        expected = h.reshape(N_BACKBONE * 4**zoom, -1, N_FORCINGS).mean(dim=1)
-        assert torch.allclose(f[0, 0], expected, atol=1e-6), zoom
-    assert model.forcing_levels(torch.zeros(N_FINE, 0)) == {}
+    return _field_of(trainer.predict_increment(T0 + k * DT, _means(_forcings(k, n_forcings))))
 
 
 @pytest.mark.parametrize("latent_zoom, latent", [(2, {0: 1, 2: 4}), (3, {0: 1, 2: 1, 3: 4})])
@@ -89,9 +78,9 @@ def test_latent_levels_and_channels(latent_zoom, latent):
 def test_context_fills_before_training_and_forecasting():
     trainer = _trainer()
     for k in range(N_CONTEXT):
-        assert trainer.train_step(_field(k), _forcings(k), T0 + k * DT) == {}
+        assert trainer.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT) == {}
     assert _predict(trainer, N_CONTEXT) is not None
-    stats = trainer.train_step(_field(N_CONTEXT), _forcings(N_CONTEXT), T0 + N_CONTEXT * DT)
+    stats = trainer.train_step(_levels(_field(N_CONTEXT)), _means(_forcings(N_CONTEXT)), T0 + N_CONTEXT * DT)
     assert set(stats) == {"recon", "state_ms", "latent_mse", "latent_persist"}
     assert sorted(stats["recon"]) == sorted(stats["state_ms"]) == [0, 2, 3, 4]
     assert sorted(stats["latent_mse"]) == sorted(stats["latent_persist"]) == [0, 2]  # latent levels
@@ -121,11 +110,11 @@ def _forward(trainer, k=N_CONTEXT):
     forcing levels made leaves that collect gradients."""
     model = trainer.model
     context, context_forcings, seconds = trainer.replay_buffer.context()
-    forcings = {z: f.clone().requires_grad_() for z, f in model.forcing_levels(_forcings(k)).items()}
+    forcings = {z: f.clone().requires_grad_() for z, f in _means(_forcings(k)).items()}
     window_forcings = {z: torch.cat([f, forcings[z].detach()], dim=1).requires_grad_()
                        for z, f in context_forcings.items()}
     window = Window(context, {}, window_forcings, [seconds + [T0 + k * DT]])  # a batch of one; no target needed
-    recon, forecast = model(model.to_levels(_field(k)), T0 + k * DT, forcings, window)
+    recon, forecast = model(_levels(_field(k)), T0 + k * DT, forcings, window)
     return recon, forecast, forcings, window_forcings
 
 
@@ -182,7 +171,7 @@ def test_every_trainable_parameter_gets_a_gradient_in_one_pass(replay):
         if p.requires_grad:
             p.register_hook(lambda g, name=name: seen.__setitem__(name, True))
     k = N_CONTEXT + 2
-    trainer.train_step(_field(k), _forcings(k), T0 + k * DT)
+    trainer.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT)
     trainable = [n for n, p in trainer.model.named_parameters() if p.requires_grad]
     assert any("CellForcingEmbedder" in n for n in trainable)
     assert trainable and sorted(seen) == sorted(trainable)
@@ -279,8 +268,8 @@ def test_replay_starts_with_the_second_update():
     replay; every update stores its window."""
     off, on = _trainer(), _trainer(replay_size=4, replay_batch=2)
     for k in range(N_CONTEXT + 2):
-        s_off = off.train_step(_field(k), _forcings(k), T0 + k * DT)
-        s_on = on.train_step(_field(k), _forcings(k), T0 + k * DT)
+        s_off = off.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT)
+        s_on = on.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT)
         if k == N_CONTEXT:
             assert s_on == s_off
     assert s_on != s_off
@@ -305,14 +294,14 @@ def test_stored_window_holds_the_context_target_forcings_and_times():
     trainer = _trainer(replay_size=4)
     _train(trainer, N_CONTEXT)
     context, _, _ = trainer.replay_buffer.context()
-    trainer.train_step(_field(N_CONTEXT), _forcings(N_CONTEXT), T0 + N_CONTEXT * DT)
+    trainer.train_step(_levels(_field(N_CONTEXT)), _means(_forcings(N_CONTEXT)), T0 + N_CONTEXT * DT)
     assert len(trainer.replay_buffer.steps) == N_CONTEXT + 1
     window = trainer.replay_buffer.window(N_CONTEXT)
     assert window.seconds == [T0 + k * DT for k in range(N_CONTEXT + 1)]
     assert all(torch.equal(window.context[z], context[z]) for z in context)
     _, cached, _ = trainer.replay_buffer.steps[-1]  # c̄_t, added after the update
     assert all(torch.equal(window.target[z], cached[z]) for z in cached)
-    expected = [trainer.model.forcing_levels(_forcings(k))[2] for k in range(N_CONTEXT + 1)]
+    expected = [_means(_forcings(k))[2] for k in range(N_CONTEXT + 1)]
     assert torch.equal(window.forcings[2], torch.cat(expected, dim=1))  # forecaster forcings, on its latent zoom
 
 
@@ -326,12 +315,12 @@ def test_forecast_slot_and_both_decodes_use_the_given_forcings_and_the_latest_ti
     slots, forecast = [], model.forecast
     model.forecast = lambda context, forcings, times: slots.append(forcings) or forecast(context, forcings, times)
     h = _forcings(N_CONTEXT)
-    increment = trainer.predict_increment(T0 + N_CONTEXT * DT, h)
+    increment = _field_of(trainer.predict_increment(T0 + N_CONTEXT * DT, _means(h)))
     assert increment.shape == (N_FINE, NLEV)
     (s_forecast, f_forecast), (s_last, f_last) = decoded
     assert s_forecast == s_last == latest_seconds and f_forecast is f_last
-    assert all(torch.equal(f_forecast[z], f) for z, f in model.forcing_levels(h).items())
-    assert torch.equal(slots[0][2][:, -1:], model.forcing_levels(h)[2])  # the forecast slot
+    assert all(torch.equal(f_forecast[z], f) for z, f in _means(h).items())
+    assert torch.equal(slots[0][2][:, -1:], _means(h)[2])  # the forecast slot
 
 
 def test_persistence_forecast_gives_exactly_zero_increment():
@@ -348,7 +337,7 @@ def test_persistence_forecast_gives_exactly_zero_increment():
 def test_reconstructor_without_time_ignores_the_clock_but_the_forecaster_does_not():
     trainer = _trainer(reconstructor_time=False)
     model = trainer.model
-    levels, forcings = model.to_levels(_field(0)), model.forcing_levels(_forcings(0))
+    levels, forcings = _levels(_field(0)), _means(_forcings(0))
     with torch.no_grad():
         noon, midnight = model.encode_frozen(levels, T0, forcings), model.encode_frozen(levels, T0 + 43200, forcings)
         assert all(torch.equal(noon[z], midnight[z]) for z in noon)
@@ -371,7 +360,7 @@ def test_inner_channels_widen_the_intermediate_level_only():
     assert [encoder[k].target_features for k in ("compress_0", "compress_1")] == [6, 4]
     assert decoder["decompress_1"].target_features == {2: 1, 3: 6}
     model = _trainer(inner_channels=6).model
-    levels, forcings = model.to_levels(_field(0)), model.forcing_levels(_forcings(0))
+    levels, forcings = _levels(_field(0)), _means(_forcings(0))
     with torch.no_grad():
         c = model.encode_frozen(levels, T0, forcings)
         out = model.decode_frozen(c, T0, forcings)
@@ -424,7 +413,7 @@ def _neighbour_trainer(n_owned=N_OWNED, **kwargs):
                   embed_dim=8, n_blocks=1, n_forecaster_blocks=1, n_forcings=N_FORCINGS,
                   reconstructor_forcings=RECONSTRUCTOR_FORCINGS, n_owned=n_owned)
     config.update(kwargs)
-    return OnlineReconstructorForecaster(patch_mgrid(globe, torch.from_numpy(backbone)), LEVELS, LATENT_LEVEL, NLEV, **config)
+    return OnlineReconstructorForecaster(patch_mgrid(globe, torch.from_numpy(backbone)), LEVELS, LATENT_LEVEL, **config)
 
 
 def _patch_values(trainer, k, width):
@@ -435,7 +424,7 @@ def _patch_values(trainer, k, width):
 
 def _train_patch(trainer, n_steps):
     for k in range(n_steps):
-        stats = trainer.train_step(_patch_values(trainer, k, NLEV), _patch_values(trainer, 50 + k, N_FORCINGS), T0 + k * DT)
+        stats = trainer.train_step(_levels(_patch_values(trainer, k, NLEV)), _means(_patch_values(trainer, 50 + k, N_FORCINGS)), T0 + k * DT)
     return stats
 
 
@@ -452,7 +441,7 @@ def test_token_overlap_gives_each_model_the_ring_and_trains():
     assert _n_parameters(only_forecaster.model.reconstructor) == _n_parameters(plain.model.reconstructor)
     # Untrained, the gates are closed: the forecast is persistence, with or without the ring.
     _train_patch(overlap, N_CONTEXT)
-    increment = overlap.predict_increment(T0 + N_CONTEXT * DT, _patch_values(overlap, 99, N_FORCINGS))
+    increment = _field_of(overlap.predict_increment(T0 + N_CONTEXT * DT, _means(_patch_values(overlap, 99, N_FORCINGS))))
     assert increment.abs().max() < 1e-6
     before = [p.detach().clone() for p in overlap.model.parameters() if p.requires_grad]
     stats = _train_patch(overlap, N_CONTEXT + 3)
@@ -472,7 +461,7 @@ def test_local_forecaster_attention_keeps_the_parameters_and_trains():
     assert not any(overlaps(plain.model.forecaster))
     stats = _train_patch(local, N_CONTEXT + 3)
     assert all(torch.isfinite(torch.tensor(list(part.values()))).all() for part in stats.values())
-    increment = local.predict_increment(T0 + (N_CONTEXT + 3) * DT, _patch_values(local, 99, N_FORCINGS))
+    increment = _field_of(local.predict_increment(T0 + (N_CONTEXT + 3) * DT, _means(_patch_values(local, 99, N_FORCINGS))))
     assert torch.isfinite(increment).all()
 
 
@@ -484,7 +473,7 @@ def test_forecaster_time_tokens_start_at_persistence_and_train():
     assert _n_parameters(tokens.model.forecaster) < _n_parameters(packed.model.forecaster)
     assert _n_parameters(tokens.model.reconstructor) == _n_parameters(packed.model.reconstructor)
     _train_patch(tokens, N_CONTEXT)
-    increment = tokens.predict_increment(T0 + N_CONTEXT * DT, _patch_values(tokens, 99, N_FORCINGS))
+    increment = _field_of(tokens.predict_increment(T0 + N_CONTEXT * DT, _means(_patch_values(tokens, 99, N_FORCINGS))))
     assert increment.abs().max() < 1e-6  # closed gates: persistence
     before = [p.detach().clone() for p in tokens.model.forecaster.parameters()]
     stats = _train_patch(tokens, N_CONTEXT + 3)
@@ -496,15 +485,15 @@ def test_token_overlap_needs_a_token_with_all_its_neighbours():
     globe = icosahedral_mgrid(n_zooms=5, n_levels=5)
     pair = patch_mgrid(globe, globe[0]["adjc"][0, :2])  # two backbone cells: neither has all its neighbours
     with pytest.raises(AssertionError, match="too small for token overlap"):
-        OnlineReconstructorForecaster(pair, LEVELS, LATENT_LEVEL, NLEV, n_context=N_CONTEXT, device=torch.device("cpu"),
+        OnlineReconstructorForecaster(pair, LEVELS, LATENT_LEVEL, n_context=N_CONTEXT, device=torch.device("cpu"),
                                       att_dim=16, n_head_channels=4, hidden_dim=16, n_blocks=1, n_forecaster_blocks=1,
                                       reconstructor_overlap=True)
 
 
 def test_losses_and_logged_values_cover_the_owned_cells_only():
     trainer = _neighbour_trainer()
-    levels = trainer.model.to_levels(_patch_values(trainer, 0, NLEV))
-    target = trainer.model.to_levels(_patch_values(trainer, 1, NLEV))
+    levels = _levels(_patch_values(trainer, 0, NLEV))
+    target = _levels(_patch_values(trainer, 1, NLEV))
     changed = {z: t.clone() for z, t in target.items()}
     for z, t in changed.items():
         t[:, :, :, N_OWNED * 4**z:] += 5.0  # the ghost cells
@@ -523,7 +512,7 @@ def test_training_with_ghost_cells_and_replay_runs_end_to_end():
     trainer = _neighbour_trainer(reconstructor_overlap=True, forecaster_overlap=True, replay_size=4, replay_batch=2)
     stats = _train_patch(trainer, N_CONTEXT + 3)
     assert all(torch.isfinite(torch.tensor(list(part.values()))).all() for part in stats.values())
-    increment = trainer.predict_increment(T0 + (N_CONTEXT + 3) * DT, _patch_values(trainer, 99, N_FORCINGS))
+    increment = _field_of(trainer.predict_increment(T0 + (N_CONTEXT + 3) * DT, _means(_patch_values(trainer, 99, N_FORCINGS))))
     assert increment.shape == (len(_patch_values(trainer, 0, NLEV)), NLEV)  # the plugin writes back the owned rows
 
 
@@ -567,7 +556,7 @@ def test_memory_is_in_the_last_block_and_stores_each_cells_own_key():
 
 def _train_patch_from(trainer, start, stop):
     for k in range(start, stop):
-        stats = trainer.train_step(_patch_values(trainer, k, NLEV), _patch_values(trainer, 50 + k, N_FORCINGS), T0 + k * DT)
+        stats = trainer.train_step(_levels(_patch_values(trainer, k, NLEV)), _means(_patch_values(trainer, 50 + k, N_FORCINGS)), T0 + k * DT)
     return stats
 
 
@@ -611,7 +600,7 @@ def test_untrained_forecast_with_memory_is_persistence():
     trainer = _neighbour_trainer(lr_forecast=0.0, lr_memory_gate=0.0, **MEMORY)
     _train_patch(trainer, 2 * N_CONTEXT + 2)
     k = 2 * N_CONTEXT + 2
-    increment = trainer.predict_increment(T0 + k * DT, _patch_values(trainer, 99, N_FORCINGS))
+    increment = _field_of(trainer.predict_increment(T0 + k * DT, _means(_patch_values(trainer, 99, N_FORCINGS))))
     assert trainer.model.forecaster.memory_age is not None  # the forecast read the memory
     assert increment.abs().max() < 1e-4
 

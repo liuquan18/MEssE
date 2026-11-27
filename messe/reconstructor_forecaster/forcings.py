@@ -1,11 +1,14 @@
-"""Forcings the RF plugin computes itself instead of reading them from ICON:
-TOA insolation from the model time, and the cell position on the sphere.
+"""Forcings the RF plugin does not read from ICON's memory each sample step:
+the TOA insolation, computed from the model time, and the static forcings
+(``forcings.statics``), built once at startup.
 """
 
 import datetime
 
 import numpy as np
 import torch
+
+from messe.common_utils.icon_data import extract_icon_cells
 
 
 def toa_insolation(unix_seconds: float, lon: torch.Tensor, lat: torch.Tensor, tsi: float = 1361.0) -> torch.Tensor:
@@ -36,3 +39,24 @@ def cell_position(lon: torch.Tensor, lat: torch.Tensor) -> torch.Tensor:
     (n, 3) = (cos lat cos lon, cos lat sin lon, sin lat): position without the
     jump of longitude at the dateline or its singularity at the poles."""
     return torch.stack([torch.cos(lat) * torch.cos(lon), torch.cos(lat) * torch.sin(lon), torch.sin(lat)], dim=1)
+
+
+def surface_height(cells):
+    """ICON's surface height [m] at ComIn's rows (owned + halo): the lowest of
+    its half-level heights ``hhl``, i.e. the topography ICON read (AES:
+    ``oromea`` of ``bc_land_sso.nc``)."""
+    return extract_icon_cells(np.asarray(cells.hhl)[:, -1, :], cells.ncells)
+
+
+def static_forcings(names, tokenizer, cells, device) -> torch.Tensor:
+    """Collective: (n_patch, columns) forcings that never change, ``names``
+    in order; config.STATIC_COLUMNS names their columns. ``cells``: ComIn's
+    ``domain.cells`` of this rank."""
+    lon, lat = tokenizer.mgrids[-1]["coords"].to(device).T
+    build = {
+        "orography": lambda: tokenizer.gather(torch.as_tensor(surface_height(cells), device=device).float()[:, None]),
+        "position": lambda: cell_position(lon, lat).float(),
+        "orientation": lambda: tokenizer.per_cell(tokenizer.mgrids[0]["frame_direction"].to(device)),
+    }
+    no_columns = torch.empty(len(tokenizer.ml_ids), 0, device=device)
+    return torch.cat([no_columns] + [build[name]() for name in names], dim=1)

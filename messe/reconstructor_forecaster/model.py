@@ -8,9 +8,10 @@ frozen copy of the encoder (below). h are the forcings.
 Levels
 ------
 ``levels`` are R2B levels, backbone first, e.g. ``[4, 6, 7, 8]`` on an R2B8
-run; zoom ``z`` is ``level - levels[0]``. A field is split into the backbone
-mean and one zero-mean residual per finer level with FieldSpaceNN's `to_zoom`
-and `encode_zooms`, and summed back with `decode_zooms`. Both losses below are
+run; zoom ``z`` is ``level - levels[0]``. The model takes and returns a field
+as its backbone mean and one zero-mean residual per finer level, and the
+forcings as their means at every zoom: `IconTokenizer` (``icon_tokenizer.py``)
+makes both from ICON's cells, as FieldSpaceNN's datasets do. Both losses below are
 FieldSpaceNN's `MGMultiLoss`, one MSE per level with weight 1 (as in
 FieldSpaceNN's configs). On the field levels that is the whole-field MSE, so
 each level counts by its share of the variance.
@@ -132,14 +133,9 @@ from fieldspacenn.src.modules.embedding import embedder as fs_embedder
 from fieldspacenn.src.modules.field_space.field_space_attention import FieldSpaceAttentionConfig
 from fieldspacenn.src.modules.field_space.field_space_layer import FieldSpaceLayerConfig
 from fieldspacenn.src.modules.grids.grid_layer import tokens_with_ring
-from fieldspacenn.src.modules.grids.grid_utils import decode_zooms, encode_zooms, to_zoom
 from fieldspacenn.src.utils.losses import MGMultiLoss
+from messe.reconstructor_forecaster.icon_tokenizer import Forcings, Levels, sample_configs
 from messe.reconstructor_forecaster.kv_memory import KVMemory
-
-# {zoom: (b, v=1, t, n_zoom, d=nlev, f)}, FieldSpaceNN's layout.
-Levels = Dict[int, torch.Tensor]
-# {zoom: (b, t, n_zoom, n_forcings)}, the forcings at a zoom; {} without forcings.
-Forcings = Dict[int, torch.Tensor]
 
 # TimeEmbedder periods in days, as in FieldSpaceNN's configs/embedding/default.yaml.
 # FieldSpaceNN's configs also have a 7-day period. It is left out: the atmosphere has no weekly
@@ -163,12 +159,6 @@ class CellForcingEmbedder(fs_embedder.StaticVariableEmbedder):
 
 # FieldSpaceNN builds embedders by class name from its embedder module.
 fs_embedder.CellForcingEmbedder = CellForcingEmbedder
-
-
-def _sample_configs(n_past: int, n_future: int, zooms: Sequence[int]) -> Dict[int, Dict]:
-    """Whole patch as one sample, ``n_past`` + ``n_future`` timesteps."""
-    conf = {"n_past_ts": n_past, "n_future_ts": n_future, "zoom_patch_sample": -1, "mask_n_last_ts": n_future}
-    return {zoom: dict(conf) for zoom in zooms}
 
 
 class Window(NamedTuple):
@@ -355,7 +345,7 @@ class Reconstructor(nn.Module):
             decoder_block_configs=decoder,
             n_head_channels=configs.n_head_channels,
         )
-        self.sample_configs = _sample_configs(1, 0, range(len(mgrids)))
+        self.sample_configs = sample_configs(1, 0, range(len(mgrids)))
 
     # FieldSpaceNN blocks write their outputs into the input dict: pass copies.
     def encode(self, levels: Levels, emb) -> Levels:
@@ -397,7 +387,7 @@ class Forecaster(nn.Module):
             )
             for _ in range(n_blocks)
         )
-        self.sample_configs = _sample_configs(n_context, 1, range(len(grid_layers)))
+        self.sample_configs = sample_configs(n_context, 1, range(len(grid_layers)))
         self.memory, self.live_kv, self.memory_age = None, None, None
         if memory:
             if token_len_time != n_context + 1 or not configs.seq_overlap_space:
@@ -444,7 +434,6 @@ class ReconstructorForecaster(nn.Module):
         mgrids,
         levels: Sequence[int],
         latent_level: int,
-        nlev: int,
         n_context: int = 4,
         n_forcings: int = 0,
         reconstructor_forcings: Sequence[int] = (),
@@ -484,10 +473,7 @@ class ReconstructorForecaster(nn.Module):
         self.reconstructor_time = reconstructor_time
         self.reconstructor_forcings = list(reconstructor_forcings)
         self.zooms = [level - levels[0] for level in levels]
-        self.fine_zoom = self.zooms[-1]
-        self.nlev = nlev
         self.all_zooms = list(range(len(mgrids)))
-        self.sample_configs = _sample_configs(1, 0, self.all_zooms)
         blocks = dict(att_dim=att_dim, n_head_channels=n_head_channels, hidden_dim=hidden_dim, embed_dim=embed_dim)
 
         self.reconstructor = Reconstructor(
@@ -533,23 +519,6 @@ class ReconstructorForecaster(nn.Module):
             emb["CellForcingEmbedder"] = forcings
         return emb
 
-    def to_levels(self, x: torch.Tensor) -> Levels:
-        """(n_fine, nlev) -> backbone mean and zero-mean residuals per level."""
-        x = x.reshape(1, 1, 1, -1, self.nlev, 1).clone()  # encode_zooms works in place
-        return encode_zooms({z: to_zoom(x, self.fine_zoom, z)[0] for z in self.zooms}, self.sample_configs, None)
-
-    def to_field(self, levels: Levels) -> torch.Tensor:
-        """Inverse of :meth:`to_levels`."""
-        return decode_zooms(dict(levels), self.sample_configs, self.fine_zoom)[self.fine_zoom].reshape(-1, self.nlev)
-
-    def forcing_levels(self, forcings: torch.Tensor) -> Forcings:
-        """(n_fine, n_forcings) -> their means at every field zoom, {} without
-        forcings."""
-        if not forcings.shape[1]:
-            return {}
-        h = forcings[None, None, :, None]  # (1, t=1, n_fine, d=1, n_forcings), to_zoom's layout
-        return {z: to_zoom(h, self.fine_zoom, z)[0][:, :, :, 0] for z in self.zooms}
-
     def reconstructor_emb(self, seconds: float, forcings: Forcings):
         """Embedding inputs of the reconstructor (live or frozen) for a field at
         ``seconds``: its time, or a constant without ``reconstructor_time``,
@@ -588,7 +557,6 @@ class OnlineReconstructorForecaster:
         mgrids,
         levels: Sequence[int],
         latent_level: int,
-        nlev: int,
         n_context: int = 4,
         lr_recon: float = 2e-4,
         lr_forecast: float = 2e-4,
@@ -619,7 +587,7 @@ class OnlineReconstructorForecaster:
         # passes; the grids must be on the same device as those.
         mgrids = [{k: v.to(device) if torch.is_tensor(v) else v for k, v in grid.items()} for grid in mgrids]
         with torch.device(device):
-            self.model = ReconstructorForecaster(mgrids, levels, latent_level, nlev, n_context, **model_kwargs)
+            self.model = ReconstructorForecaster(mgrids, levels, latent_level, n_context, **model_kwargs)
         self.ddp_model = (
             DDP(self.model, broadcast_buffers=False)  # grid buffers differ: patch sizes differ
             if dist.is_initialized() and dist.get_world_size() > 1
@@ -657,16 +625,15 @@ class OnlineReconstructorForecaster:
     def _forecaster_forcings(self, forcings: Forcings) -> Forcings:
         return {z: f for z, f in forcings.items() if z == self.model.forecast_zoom}
 
-    def train_step(self, x: torch.Tensor, forcings: torch.Tensor, seconds: float) -> Dict:
-        """Train on the normalized patch ``x`` (n_fine, nlev) with the
-        normalized forcings (n_fine, n_forcings), both valid at ``seconds``,
-        once the context is full, then add its frozen latent and forcings to
-        the replay buffer, where they join the context. Returns the per-level
-        losses for the log, empty while the context fills."""
+    def train_step(self, levels: Levels, forcings: Forcings, seconds: float) -> Dict:
+        """Train on the normalized field's ``levels`` with the normalized
+        forcings' means at every zoom (`IconTokenizer.split`/`means`), both
+        valid at ``seconds``, once the context is full, then add its frozen
+        latent and forcings to the replay buffer, where they join the context.
+        Returns the per-level losses for the log, empty while the context fills."""
         stats = {}
         self.model.train()
         with torch.device(self.device):
-            levels, forcings = self.model.to_levels(x), self.model.forcing_levels(forcings)
             with torch.no_grad():
                 latent = self.model.encode_frozen(levels, seconds, forcings)
             if self.replay_buffer.context_full:
@@ -718,12 +685,13 @@ class OnlineReconstructorForecaster:
         return stats
 
     @torch.no_grad()
-    def predict_increment(self, seconds: float, forcings: torch.Tensor):
+    def predict_increment(self, seconds: float, forcings: Forcings) -> Optional[Levels]:
         """Change from the latest context state to ``seconds``,
-        D̄(ĉ) - D̄(c̄_latest), both through the frozen decoder: (n_fine, nlev)
-        normalized, or ``None`` while the context fills. ``forcings``
-        (n_fine, n_forcings, normalized) are those at ``seconds`` as far as
-        they are known; they condition the forecast slot and both decodes.
+        D̄(ĉ) - D̄(c̄_latest), both through the frozen decoder: the levels of
+        the normalized increment (`IconTokenizer.join` makes it a field), or
+        ``None`` while the context fills. ``forcings`` (normalized, their means
+        at every zoom) are those at ``seconds`` as far as they are known; they
+        condition the forecast slot and both decodes.
         Both decodes also use the time of c̄_latest, so any time dependence of
         the decoder cancels (job 28418236: decoding ĉ at its own valid time let
         it leak into r8)."""
@@ -733,9 +701,8 @@ class OnlineReconstructorForecaster:
         context, context_forcings, context_seconds = self.replay_buffer.context()
         last_seconds, last_latent, _ = self.replay_buffer.steps[-1]
         with torch.device(self.device):
-            forcings = self.model.forcing_levels(forcings)
             slots = {z: torch.cat([f, forcings[z]], dim=1) for z, f in context_forcings.items()}
             forecast = self.model.forecast(context, slots, [context_seconds + [seconds]])
             forecast = self.model.decode_frozen(forecast, last_seconds, forcings)
             last = self.model.decode_frozen(last_latent, last_seconds, forcings)
-            return self.model.to_field({z: forecast[z] - last[z] for z in forecast})
+            return {z: forecast[z] - last[z] for z in forecast}

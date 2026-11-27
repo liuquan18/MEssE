@@ -218,7 +218,8 @@ def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
     """One reconstructor-style attention block (tokens on zoom 0, fields on zooms 0 and 1) with
     random weights, so its gates are open: a change in one token's cells reaches, with local
     attention, exactly that token and its 12 neighbours; with global attention, every token."""
-    from messe.reconstructor_forecaster.model import _BlockConfigs, _sample_configs
+    from messe.reconstructor_forecaster.icon_tokenizer import sample_configs
+    from messe.reconstructor_forecaster.model import _BlockConfigs
     from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model, create_encoder_decoder_block
 
     torch.manual_seed(0)
@@ -233,7 +234,7 @@ def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
     def run(x):
         emb = {"TimeEmbedder": {z: torch.zeros(1, 1) for z in (0, 1)}}
         with torch.no_grad():
-            return block([{z: t.clone() for z, t in x.items()}], sample_configs=_sample_configs(1, 0, [0, 1]), emb_groups=[emb])[0]
+            return block([{z: t.clone() for z, t in x.items()}], sample_configs=sample_configs(1, 0, [0, 1]), emb_groups=[emb])[0]
 
     x = {z: torch.randn(1, 1, 1, 320 * 4**z, 1, 1) for z in (0, 1)}
     token = int(torch.nonzero(~mgrid[0]["adjc_mask"].any(1))[0])  # a token with all 12 neighbours
