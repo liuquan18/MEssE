@@ -16,7 +16,6 @@ Usage: $0 <ICON_DIR> <MKEXP_CONFIG> <COMIN_PLUGIN_SCRIPT> <LEVANTE_ACCOUNT> <EXP
   NUM_NODES:            Optional number of GPU nodes (default: the config's jobs.run.nodes)
   KEY=VALUE:            Optional further mkexp settings, e.g. jobs.run.time_limit=00:30:00
                         MESSE_RF_CONFIG_FILE=/path/to/config.yaml FINAL_DATE=2020-01-10T00:00:00
-Set NO_SUBMIT=1 to create the experiment scripts without submitting them.
 EOF
     exit 1
 }
@@ -39,33 +38,15 @@ ARGS=(
     "MESSE_PYTHON=${ICON_DIR}/py_env/bin/python3"
 )
 if [[ $# -gt 0 && "$1" != *=* ]]; then
-    if ! [[ "$1" =~ ^[1-9][0-9]*$ ]]; then
-        echo "Error: NUM_NODES must be a positive integer, got: $1" >&2
-        exit 1
-    fi
     ARGS+=("jobs.run.nodes=$1")
     shift
 fi
-for arg in "$@"; do
-    if [[ "$arg" != *=* ]]; then
-        echo "Error: expected KEY=VALUE, got: $arg" >&2
-        exit 1
-    fi
-    ARGS+=("$arg")
-done
+ARGS+=("$@")
 
 ICON_SRC_DIR="${ICON_DIR}/src_code/icon-model"
 ICON_BUILD_DIR="${ICON_DIR}/build_dir"
 PYTHON="${ICON_DIR}/py_env/bin/python3"
 PYTHON_ADAPTER_LIB="${ICON_BUILD_DIR}/externals/comin/build/_icon/plugins/python_adapter/libpython_adapter.so"
-
-for path in "$ICON_SRC_DIR/etc/Modules" "$ICON_BUILD_DIR/run/SETUP.config" "$ICON_BUILD_DIR/bin/icon" \
-            "$PYTHON" "$PYTHON_ADAPTER_LIB" "$MKEXP_CONFIG" "$COMIN_PLUGIN_SCRIPT"; do
-    if [[ ! -e "$path" ]]; then
-        echo "Error: not found: $path" >&2
-        exit 1
-    fi
-done
 
 # ComIn's python adapter runs the plugin in the interpreter it was linked against and
 # stops if the env's Python has another version (the env holds torch and messe).
@@ -101,10 +82,6 @@ fi
 
 mkexp "$MKEXP_CONFIG" "${ARGS[@]}"
 
-if [[ "${NO_SUBMIT:-0}" == "1" ]]; then
-    echo "NO_SUBMIT=1: not submitting. Submit with: cd ${SCRIPT_DIR} && sbatch ${EXPERIMENT_NAME}.run_start"
-    exit 0
-fi
 cd "$SCRIPT_DIR"
 echo "Submitting: ${SCRIPT_DIR}/${EXPERIMENT_NAME}.run_start"
 sbatch "${EXPERIMENT_NAME}.run_start"
