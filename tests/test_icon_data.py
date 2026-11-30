@@ -1,132 +1,87 @@
-"""Unit tests for messe.common.icon_data: ComIn arrays <-> flat cell arrays and ICON's
-clock. Pure numpy/torch: no comin, no MPI, no GPU.
-"""
+"""Tests for messe.common_utils.icon_data: the cells a rank owns in ComIn's arrays, and ICON's clock."""
 
 import datetime
+import types
 
 import numpy as np
 import pytest
+import torch
 
-from messe.common_utils.icon_data import extract_icon_cells, insert_icon_cells, parse_icon_datetime, sample_interval
+from messe.common_utils.icon_data import OwnedCells, parse_icon_datetime, sample_interval
 
-
-# ----------------------------------------------------------------------------
-# parse_icon_datetime
-# ----------------------------------------------------------------------------
+CPU = torch.device("cpu")
 
 
 def test_parse_icon_datetime():
-    dt = parse_icon_datetime("2026-09-10T12:34:56.789")
-    assert dt == datetime.datetime(2026, 9, 10, 12, 34, 56, tzinfo=datetime.timezone.utc)
+    assert parse_icon_datetime("2026-09-10T12:34:56.789") == datetime.datetime(
+        2026, 9, 10, 12, 34, 56, tzinfo=datetime.timezone.utc
+    )
+    assert parse_icon_datetime("2026-01-01T00:00:00") == datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
 
-def test_parse_icon_datetime_no_fractional_seconds():
-    dt = parse_icon_datetime("2026-01-01T00:00:00")
-    assert dt == datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+def _domain_cells(nproma, nblks, ncells, owned_rows):
+    """ComIn's ``domain.cells``: ``ncells`` rows of (nproma, nblks) blocks, then padding that
+    would look owned; global id of row c is 100 + c."""
+    decomp = np.zeros(nproma * nblks, dtype=np.int32)
+    decomp[:ncells] = 1
+    decomp[owned_rows] = 0
+    glb_index = np.zeros(nproma * nblks, dtype=np.int32)
+    glb_index[:ncells] = 101 + np.arange(ncells)  # 1-based
+    return types.SimpleNamespace(ncells=ncells, decomp_domain=decomp.reshape(nproma, nblks, order="F"), glb_index=glb_index)
 
 
-# ----------------------------------------------------------------------------
-# extract_icon_cells / insert_icon_cells
-# ----------------------------------------------------------------------------
+NPROMA, NBLKS, NCELLS = 4, 3, 10
+OWNED_ROWS = np.array([0, 2, 5, 6, 9])  # the others are halo (or padding beyond NCELLS)
 
 
-def _make_comin_buffer(nproma, nlev, nblk, seed=0):
-    """A COMIN-shaped (nproma, nlev, nblk) buffer with distinct values per
-    cell so extraction order bugs would show up as wrong values, not just
-    wrong shapes."""
-    rng = np.random.default_rng(seed)
-    return rng.standard_normal((nproma, nlev, nblk))
+def _comin_array(nlev, seed=0):
+    """A (nproma, nlev, nblks, 1, 1) Fortran-ordered array, as ComIn hands it out."""
+    values = np.random.default_rng(seed).standard_normal((NPROMA, nlev, NBLKS))
+    return np.asfortranarray(values)[..., None, None]
 
 
-def test_extract_icon_cells_3d_matches_fortran_unravel():
-    nproma, nlev, nblk = 4, 3, 2
-    buf = _make_comin_buffer(nproma, nlev, nblk)
-    nc = nproma * nblk  # no padding cells in this case
-
-    extracted = extract_icon_cells(buf, nc)
-    assert extracted.shape == (nc, nlev)
-
-    # Cell c (0-based, Fortran order) is buf[c % nproma, :, c // nproma].
-    for c in range(nc):
-        expected = buf[c % nproma, :, c // nproma]
-        assert np.allclose(extracted[c], expected)
+def test_owned_cells_are_the_rows_without_halo_and_their_global_ids():
+    cells = OwnedCells.of_domain(_domain_cells(NPROMA, NBLKS, NCELLS, OWNED_ROWS), CPU)
+    assert np.array_equal(cells.blk * NPROMA + cells.idx, OWNED_ROWS)
+    assert np.array_equal(cells.ids, 100 + OWNED_ROWS)
 
 
-def test_extract_icon_cells_drops_padding_beyond_nc():
-    nproma, nlev, nblk = 4, 2, 1
-    buf = _make_comin_buffer(nproma, nlev, nblk)
-    nc = 3  # only 3 of the 4 slots are real (owned+halo) cells
-
-    extracted = extract_icon_cells(buf, nc)
-    assert extracted.shape == (nc, nlev)
-
-
-def test_extract_icon_cells_2d_surface_field():
-    nproma, nblk = 4, 2
-    buf = _make_comin_buffer(nproma, 1, nblk)[:, 0, :]  # (nproma, nblk), single level
-    nc = nproma * nblk
-
-    extracted = extract_icon_cells(buf, nc)
-    assert extracted.shape == (nc,)
-    for c in range(nc):
-        assert extracted[c] == pytest.approx(buf[c % nproma, c // nproma])
+@pytest.mark.parametrize("nlev", [1, 3])
+def test_read_gives_the_owned_rows_in_fortran_order(nlev):
+    cells = OwnedCells.of_domain(_domain_cells(NPROMA, NBLKS, NCELLS, OWNED_ROWS), CPU)
+    array = _comin_array(nlev)
+    values = cells.read(array)
+    assert values.dtype == torch.float32 and values.shape == (len(OWNED_ROWS), nlev)
+    expected = [array[c % NPROMA, :, c // NPROMA, 0, 0] for c in OWNED_ROWS]
+    torch.testing.assert_close(values, torch.tensor(np.array(expected)).float())
 
 
-def test_extract_icon_cells_drops_trailing_singleton_dims():
-    nproma, nlev, nblk = 4, 3, 2
-    buf = _make_comin_buffer(nproma, nlev, nblk)[..., None]  # COMIN sometimes adds a (..., 1) axis
-    nc = nproma * nblk
-
-    extracted = extract_icon_cells(buf, nc)
-    assert extracted.shape == (nc, nlev)
-
-
-def test_insert_icon_cells_inverts_extract_icon_cells():
-    nproma, nlev, nblk = 4, 3, 2
-    buf = _make_comin_buffer(nproma, nlev, nblk)
-    nc = nproma * nblk
-
-    extracted = extract_icon_cells(buf, nc)
-
-    target = np.zeros_like(buf)
-    insert_icon_cells(np.asarray(extracted), target)
-    assert np.allclose(target, buf)
+def test_read_puts_arrays_side_by_side_and_reads_2d_arrays():
+    cells = OwnedCells.of_domain(_domain_cells(NPROMA, NBLKS, NCELLS, OWNED_ROWS), CPU)
+    a, b = _comin_array(2, seed=1), _comin_array(1, seed=2)[:, 0, :, 0, 0]  # b: (nproma, nblks), e.g. hhl[:, -1]
+    both = cells.read(a, b)
+    assert both.shape == (len(OWNED_ROWS), 3)
+    torch.testing.assert_close(both[:, 2], torch.tensor(b.ravel(order="F")[OWNED_ROWS]).float())
+    assert cells.read().shape == (len(OWNED_ROWS), 0)
 
 
-def test_insert_icon_cells_respects_indices():
-    nproma, nlev, nblk = 4, 2, 1
-    buf = np.zeros((nproma, nlev, nblk))
-    # Only write cells 0 and 2 (e.g. "owned" cells in a graph with halos).
-    indices = np.array([0, 2])
-    values = np.array([[1.0, 2.0], [3.0, 4.0]])
-
-    insert_icon_cells(values, buf, indices=indices)
-
-    assert np.allclose(buf[0, :, 0], [1.0, 2.0])
-    assert np.allclose(buf[2, :, 0], [3.0, 4.0])
-    # Untouched cells stay zero.
-    assert np.allclose(buf[1, :, 0], [0.0, 0.0])
-    assert np.allclose(buf[3, :, 0], [0.0, 0.0])
-
-
-# --------------------------------------------------------------------------
-# sample_interval
-# --------------------------------------------------------------------------
+def test_write_fills_the_owned_rows_in_place_and_leaves_the_halo():
+    cells = OwnedCells.of_domain(_domain_cells(NPROMA, NBLKS, NCELLS, OWNED_ROWS), CPU)
+    variable = np.zeros((NPROMA, 2, NBLKS, 1, 1), order="F")
+    values = torch.arange(len(OWNED_ROWS) * 2, dtype=torch.float32).view(-1, 2) + 1
+    cells.write(variable, values)
+    flat = variable[..., 0, 0].transpose(0, 2, 1).reshape(-1, 2, order="F")  # row c = (blk, idx) in Fortran order
+    assert np.array_equal(flat[OWNED_ROWS], values.numpy())
+    assert not np.delete(flat, OWNED_ROWS, axis=0).any()
+    torch.testing.assert_close(cells.read(variable), values)
 
 
 def test_sample_interval_converts_seconds_to_whole_steps():
-    assert sample_interval(600, 60) == (10, 600)     # R2B8 today: 60 s steps
-    assert sample_interval(600, 10) == (60, 600)     # same 10 minutes at 10 s steps
-    assert sample_interval(600, 450) == (1, 450)     # 450 s steps: nearest is one step
+    assert sample_interval(600, 60) == (10, 600)
+    assert sample_interval(600, 10) == (60, 600)
+    assert sample_interval(600, 450) == (1, 450)
     assert sample_interval(1800, 450) == (4, 1800)
-
-
-def test_sample_interval_rounds_to_the_realizable_interval():
-    stride, interval = sample_interval(600, 45)      # 13.3 steps -> 13
-    assert (stride, interval) == (13, 585)
-
-
-def test_sample_interval_is_at_least_one_step_and_needs_a_positive_timestep():
-    assert sample_interval(5, 60) == (1, 60)         # asked for less than one step
+    assert sample_interval(600, 45) == (13, 585)  # the realizable interval nearest to the wanted one
+    assert sample_interval(5, 60) == (1, 60)  # at least one step
     with pytest.raises(ValueError):
         sample_interval(600, 0)

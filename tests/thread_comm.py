@@ -34,6 +34,9 @@ class ThreadComm:
         self.hub.barrier.wait(timeout=30)
         return [self.hub.deposits[(key, r)] for r in range(self.hub.size)]
 
+    def allreduce(self, value):
+        return sum(self._rendezvous(value))
+
     def Allgather(self, sendbuf, recvbuf):
         sends = self._rendezvous(np.array(sendbuf, copy=True))
         for src in range(self.hub.size):

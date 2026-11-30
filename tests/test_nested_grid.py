@@ -1,4 +1,4 @@
-"""Tests for common_utils/nested_grid.py: rank patches and the cell redistribution.
+"""Tests for common_utils/nested_grid.py and redistribution.py: rank patches and moving cells.
 
 Synthetic nested grids in FieldSpaceNN's ``mgrids`` format. The exchange runs
 on `thread_comm`'s in-process communicator, so no MPI job is needed. The patch
@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from messe.common_utils.nested_grid import Redistribution, ghost_cells, patch_mgrid
+from messe.common_utils.nested_grid import ghost_cells, patch_mgrid
+from messe.common_utils.redistribution import Redistribution
 from icosahedron import icosahedral_mgrid
 from thread_comm import run_ranks
 
@@ -47,13 +48,10 @@ def test_patch_is_the_nested_descendants_with_local_adjacency():
         inside = torch.isin(global_adjc, ids)
         # Neighbors inside the patch are the global ones, renumbered to patch rows.
         assert torch.equal(ids[local["adjc"]][inside], global_adjc[inside])
-        # Neighbors outside fall back to the cell itself and are masked, except
-        # in the polar-fix columns 2 and 6.
+        # Neighbors outside fall back to the cell itself and are masked.
         rows = torch.arange(len(ids))[:, None].expand(-1, 9)
         assert torch.equal(local["adjc"][~inside], rows[~inside])
-        columns = [0, 1, 3, 4, 5, 7, 8]
-        assert torch.equal(local["adjc_mask"][:, columns], ~inside[:, columns])
-        assert not local["adjc_mask"][:, [2, 6]].any()
+        assert torch.equal(local["adjc_mask"], ~inside)
 
 
 def test_redistribution_gives_every_rank_the_cells_it_needs():

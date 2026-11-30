@@ -1,31 +1,19 @@
-"""Configuration of reconstructor_forecaster/plugin.py, read from one YAML file
-(``config/fieldspace_rf_r2b8.yaml``; the runscript sets ``MESSE_RF_CONFIG``).
-
-There are no defaults here: every key is required and unknown keys are errors,
-so a file always states a whole run and a typo stops it at startup, not after
-the dry run. The attention and compress blocks are not listed in the file:
-`model.autoencoder_configs` derives them from the levels and
-channels, so their zoom lists always agree.
-"""
+"""The settings of one RF run, read from a YAML file (``MESSE_RF_CONFIG``). Every key is
+required and unknown keys are errors, so a file states a whole run and a typo stops it at
+startup. Model times are in seconds; the trainer turns them into sample steps."""
 
 from dataclasses import dataclass, fields
-from typing import Dict, List, Optional
 
 import yaml
 
-# Columns of the static forcing "position": the cell centre as a unit vector on the sphere,
-# reconstructor_forecaster.forcings.cell_position. Horizontal position only; sin_lat is latitude, not height.
-POSITION_NAMES = ["cos_lat_cos_lon", "cos_lat_sin_lon", "sin_lat"]
-# Columns of the static forcing "orientation": which way the backbone cell of a cell is turned, as the north
-# and east component of the unit direction from its centre to its corner A (icon_grid.py).
-# About (1, 0) for a triangle pointing north, (-1, 0) for one pointing south.
-ORIENTATION_NAMES = ["frame_north", "frame_east"]
-# forcings.statics -> their columns; reconstructor_forecaster.forcings.static_forcings builds them.
+POSITION_NAMES = ["cos_lat_cos_lon", "cos_lat_sin_lon", "sin_lat"]  # forcings.cell_position
+ORIENTATION_NAMES = ["frame_north", "frame_east"]  # direction from the backbone cell's centre to its corner A
 STATIC_COLUMNS = {"orography": ["orography"], "position": POSITION_NAMES, "orientation": ORIENTATION_NAMES}
+ATTENTION_SCOPES = ("global", "local")
 
 
 @dataclass(frozen=True)
-class Run:
+class RunConfig:
     icon_var: str
     sample_seconds: float
     dry_run_seconds: float
@@ -34,29 +22,43 @@ class Run:
 
 
 @dataclass(frozen=True)
-class Grid:
+class GridConfig:
     dir: str
-    levels: List[int]
+    levels: list[int]
     latent_level: int
     ghost_rings: int
 
+    def __post_init__(self):
+        if self.ghost_rings not in (0, 1):
+            raise ValueError(f"ghost_rings must be 0 or 1, not {self.ghost_rings}")
+
 
 @dataclass(frozen=True)
-class Forcings:
-    icon_fields: List[str]
+class ForcingsConfig:
+    icon_fields: list[str]
     insolation: bool
-    statics: List[str]
-    reconstructor: List[str]
+    statics: list[str]
+    reconstructor: list[str]
+
+    def __post_init__(self):
+        if unknown := sorted(set(self.statics) - set(STATIC_COLUMNS)):
+            raise ValueError(f"statics: not among {list(STATIC_COLUMNS)}: {unknown}")
+        if unknown := sorted(set(self.reconstructor) - set(self.names)):
+            raise ValueError(f"reconstructor: not among {self.names}: {unknown}")
 
     @property
-    def names(self) -> List[str]:
-        """All forcings in column order; the forecaster gets all of them."""
+    def names(self) -> list[str]:
+        """Every forcing column, in order; the forecaster gets all of them."""
         static_columns = [column for static in self.statics for column in STATIC_COLUMNS[static]]
         return self.icon_fields + ["insolation"] * self.insolation + static_columns
 
+    @property
+    def reconstructor_columns(self) -> list[int]:
+        return [self.names.index(name) for name in self.reconstructor]
+
 
 @dataclass(frozen=True)
-class Blocks:
+class BlocksConfig:
     att_dim: int
     n_head_channels: int
     hidden_dim: int
@@ -64,15 +66,15 @@ class Blocks:
 
 
 @dataclass(frozen=True)
-class Training:
+class TrainingConfig:
     grad_clip: float
 
 
 @dataclass(frozen=True)
-class Reconstructor:
+class ReconstructorConfig:
     n_blocks: int
     latent_channels: int
-    inner_channels: Optional[int]
+    inner_channels: int | None
     time_input: bool
     token_overlap_space: bool
     attention: str
@@ -80,9 +82,13 @@ class Reconstructor:
     lr: float
     lr_warmup_seconds: float
 
+    def __post_init__(self):
+        if self.attention not in ATTENTION_SCOPES:
+            raise ValueError(f"attention must be one of {ATTENTION_SCOPES}, not {self.attention}")
+
 
 @dataclass(frozen=True)
-class Forecaster:
+class ForecasterConfig:
     n_blocks: int
     n_context: int
     token_len_time: int
@@ -92,93 +98,37 @@ class Forecaster:
     replay_seconds: float
     replay_warmup_seconds: float
     replay_batch: int
-    memory_seconds: float  # key/value memory searched before each window's context; 0 = off
+    memory_seconds: float  # 0 = no key/value memory
     memory_warmup_seconds: float
     memory_topk: int
     memory_gate_lr: float
 
+    def __post_init__(self):
+        if self.attention not in ATTENTION_SCOPES:
+            raise ValueError(f"attention must be one of {ATTENTION_SCOPES}, not {self.attention}")
+
 
 @dataclass(frozen=True)
 class Config:
-    run: Run
-    grid: Grid
-    forcings: Forcings
-    blocks: Blocks
-    training: Training
-    reconstructor: Reconstructor
-    forecaster: Forecaster
-
-    def __post_init__(self):
-        unknown = set(self.forcings.statics) - set(STATIC_COLUMNS)
-        if unknown:
-            raise ValueError(f"forcings.statics: not among {list(STATIC_COLUMNS)}: {sorted(unknown)}")
-        unknown = set(self.forcings.reconstructor) - set(self.forcings.names)
-        if unknown:
-            raise ValueError(f"forcings.reconstructor: not among {self.forcings.names}: {sorted(unknown)}")
-        for name, model in (("reconstructor", self.reconstructor), ("forecaster", self.forecaster)):
-            if model.attention not in ("global", "local"):
-                raise ValueError(f"{name}.attention must be global or local, not {model.attention}")
-        f = self.forecaster
-        if not 1 <= f.token_len_time <= f.n_context + 1 or (f.n_context + 1) % f.token_len_time:
-            raise ValueError(
-                f"forecaster.token_len_time must divide n_context + 1 = {f.n_context + 1}, not {f.token_len_time}"
-            )
-        if f.memory_seconds and (f.memory_topk < 1 or f.attention != "local" or f.token_len_time != f.n_context + 1):
-            raise ValueError(
-                "forecaster.memory_seconds > 0 needs memory_topk >= 1, attention: local and token_len_time = n_context + 1"
-            )
-        if self.grid.ghost_rings not in (0, 1):
-            raise ValueError(f"grid.ghost_rings must be 0 or 1, not {self.grid.ghost_rings}")
-
-    def trainer_kwargs(self, sample_seconds: float) -> Dict:
-        """Keywords of `OnlineReconstructorForecaster`, with model times turned
-        into sample steps of the realized interval."""
-        steps = lambda seconds: int(seconds // sample_seconds)  # noqa: E731
-        r, f, names = self.reconstructor, self.forecaster, self.forcings.names
-        # The key/value memory holds the span before the context of the oldest window replay can draw.
-        memory_size = f.n_context + steps(f.replay_seconds) + steps(f.memory_seconds) if steps(f.memory_seconds) else 0
-        return dict(
-            n_context=f.n_context,
-            n_forcings=len(names),
-            reconstructor_forcings=[names.index(name) for name in self.forcings.reconstructor],
-            latent_channels=r.latent_channels,
-            inner_channels=r.inner_channels,
-            n_blocks=r.n_blocks,
-            n_forecaster_blocks=f.n_blocks,
-            att_dim=self.blocks.att_dim,
-            n_head_channels=self.blocks.n_head_channels,
-            hidden_dim=self.blocks.hidden_dim,
-            embed_dim=self.blocks.embed_dim,
-            ema_decay=r.ema_decay,
-            reconstructor_time=r.time_input,
-            reconstructor_overlap=r.token_overlap_space,
-            reconstructor_attention=r.attention,
-            forecaster_overlap=f.token_overlap_space,
-            forecaster_attention=f.attention,
-            forecaster_token_len_time=f.token_len_time,
-            lr_recon=r.lr,
-            lr_forecast=f.lr,
-            lr_warmup=steps(r.lr_warmup_seconds),
-            replay_size=steps(f.replay_seconds),
-            replay_warmup=steps(f.replay_warmup_seconds),
-            replay_batch=f.replay_batch,
-            memory_size=memory_size,
-            memory_seconds=f.memory_seconds,
-            memory_topk=f.memory_topk,
-            memory_warmup=steps(f.memory_warmup_seconds),
-            lr_memory_gate=f.memory_gate_lr,
-            grad_clip=self.training.grad_clip,
-        )
+    run: RunConfig
+    grid: GridConfig
+    forcings: ForcingsConfig
+    blocks: BlocksConfig
+    training: TrainingConfig
+    reconstructor: ReconstructorConfig
+    forecaster: ForecasterConfig
 
 
-def _section(cls, values: Dict, name: str):
-    """``cls`` from a YAML mapping with exactly its keys. YAML reads ``1e-3``
-    without a dot as a string, so float fields are converted."""
-    keys = {field.name: field.type for field in fields(cls)}
-    unknown, missing = sorted(set(values) - set(keys)), sorted(set(keys) - set(values))
+def _section(cls, values: dict, name: str):
+    """``cls`` from a mapping with exactly its keys. YAML reads ``1e-3`` as a string."""
+    types = {field.name: field.type for field in fields(cls)}
+    unknown, missing = sorted(set(values) - set(types)), sorted(set(types) - set(values))
     if unknown or missing:
         raise ValueError(f"{name}: unknown keys {unknown}, missing keys {missing}")
-    return cls(**{key: float(value) if keys[key] is float else value for key, value in values.items()})
+    try:
+        return cls(**{key: float(value) if types[key] is float else value for key, value in values.items()})
+    except ValueError as error:
+        raise ValueError(f"{name}.{error}") from None
 
 
 def load_config(path: str) -> Config:

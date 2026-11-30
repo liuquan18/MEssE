@@ -4,8 +4,10 @@ patch's multi-scale fields."""
 import types
 
 import numpy as np
+import pytest
 import torch
 
+from messe.common_utils.icon_data import OwnedCells
 from messe.reconstructor_forecaster.icon_tokenizer import IconTokenizer, join_levels, level_means, split_levels
 from icosahedron import icosahedral_mgrid
 from thread_comm import run_ranks
@@ -42,9 +44,8 @@ def test_level_means_are_the_means_over_each_zooms_cells():
 
 
 def _comin_cells(owned, halo, n_global, nproma, rng):
-    """ComIn's ``domain.cells`` of one rank: its owned and halo ICON cells in a
-    shuffled local order, several blocks of ``nproma``. Also returns the ICON
-    id of every local row."""
+    """ComIn's ``domain.cells`` of one rank: its owned and halo ICON cells in a shuffled local
+    order, several blocks of ``nproma``. Also returns the ICON id of every local row."""
     local = rng.permutation(np.concatenate([owned, halo]))
     nblks = -(-len(local) // nproma)
     decomp = np.ones(nproma * nblks, dtype=np.int32)
@@ -58,8 +59,15 @@ def _comin_cells(owned, halo, n_global, nproma, rng):
     return cells, local
 
 
+def comin_array(values, nproma, nblks):
+    """(n_local, nlev) values of ComIn's rows as ComIn's (nproma, nlev, nblks, 1, 1) array."""
+    rows = np.full((nproma * nblks, values.shape[1]), np.nan)
+    rows[: len(values)] = values
+    return np.asfortranarray(rows.reshape(nblks, nproma, -1).transpose(1, 2, 0))[..., None, None]
+
+
 def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
-    size, nlev = 3, 2
+    size, nlev, nproma = 3, 2, 100
     ml_grid = icosahedral_mgrid(n_zooms=3, n_levels=3)  # 80 tokens of 16 cells; ML order shuffled against ICON's
     icon_id_of_ml = ml_grid[-1]["file_index"].numpy()
     n_tokens, n_fine = len(ml_grid[0]["coords"]), len(icon_id_of_ml)
@@ -74,25 +82,40 @@ def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
     for r in range(size):
         owned = np.flatnonzero(rank_of_icon_cell == r)
         halo = rng.choice(np.flatnonzero(rank_of_icon_cell != r), 10, replace=False)
-        cells, local = _comin_cells(owned, halo, n_fine, nproma=100, rng=rng)
+        cells, local = _comin_cells(owned, halo, n_fine, nproma, rng)
         values = field[local].copy()
         values[np.isin(local, halo)] = np.nan  # halo rows must never be read
-        ranks.append((cells, local, owned, values))
+        nblks = cells.decomp_domain.shape[1]
+        ranks.append((cells, local, owned, comin_array(values, nproma, nblks), np.zeros((nproma, nlev, nblks))))
 
     def rank_fn(comm):
-        cells, local, owned, values = ranks[comm.Get_rank()]
-        tokenizer = IconTokenizer.build(comm, cells, ml_grid, [4, 5, 6], ghost_rings=True, device=torch.device("cpu"))
-        patch = tokenizer.gather(torch.from_numpy(values))
-        return tokenizer, patch, tokenizer.scatter(patch * 10.0)
+        cells, _, _, array, written = ranks[comm.Get_rank()]
+        icon_cells = OwnedCells.of_domain(cells, torch.device("cpu"))
+        tokenizer = IconTokenizer.build(comm, icon_cells, ml_grid, [4, 5, 6], ghost_rings=True)
+        patch = tokenizer.gather(icon_cells.read(array))
+        icon_cells.write(written, tokenizer.scatter(patch * 10.0))
+        return tokenizer, patch
 
     covered = []
-    for (cells, local, owned, _), (tokenizer, patch, back) in zip(ranks, run_ranks(size, rank_fn)):
+    for (cells, local, owned, _, written), (tokenizer, patch) in zip(ranks, run_ranks(size, rank_fn)):
         assert cells.decomp_domain.shape[1] > 1  # several blocks
-        assert tokenizer.n_ghost_tokens > 0
-        assert np.array_equal(tokenizer.icon_ids, icon_id_of_ml[tokenizer.ml_ids])
+        assert len(tokenizer.mgrids[0]["coords"]) > tokenizer.n_owned_tokens  # ghost tokens
         assert np.array_equal(patch, field[tokenizer.icon_ids])  # owned tokens, then ghost tokens, ML order
-        assert np.array_equal(np.sort(local[tokenizer.owned_rows]), owned)  # the rows of the owned ICON cells
-        assert np.array_equal(back, field[local[tokenizer.owned_rows]] * 10.0)
-        assert all(len(g["coords"]) == len(tokenizer.ml_ids) // 4 ** (2 - z) for z, g in enumerate(tokenizer.mgrids))
-        covered.append(tokenizer.ml_ids[: tokenizer.n_owned_cells])
+        rows = written.transpose(2, 0, 1).reshape(-1, nlev)[: len(local)]  # ComIn's rows
+        is_owned = np.isin(local, owned)
+        assert np.array_equal(rows[is_owned], field[local[is_owned]] * 10.0)
+        assert not rows[~is_owned].any()  # nothing written to the halo
+        assert all(len(g["coords"]) == tokenizer.n_cells // 4 ** (2 - z) for z, g in enumerate(tokenizer.mgrids))
+        covered.append(tokenizer.icon_ids[: tokenizer.n_owned_cells])
     assert np.array_equal(np.sort(np.concatenate(covered)), np.arange(n_fine))  # every cell in one patch's own tokens
+
+
+def test_tokenizer_rejects_an_ml_grid_that_is_not_icons():
+    ml_grid = icosahedral_mgrid(n_zooms=2, n_levels=2)
+    cells, _ = _comin_cells(np.arange(100), np.arange(100, 110), 100, 64, np.random.default_rng(0))
+
+    def rank_fn(comm):
+        return IconTokenizer.build(comm, OwnedCells.of_domain(cells, torch.device("cpu")), ml_grid, [4, 5], False)
+
+    with pytest.raises(ValueError, match="ICON's grid does not"):
+        run_ranks(1, rank_fn)

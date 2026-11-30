@@ -1,10 +1,9 @@
 """MEssE: AI models trained online, in memory, inside a running ICON simulation (ComIn plugins).
 
-- common_utils/             ComIn <-> tensors, MPI setup, normalization, checkpoints,
-                             rank patches of the nested grids;
-- reconstructor_forecaster/  the model (RF): plugin, model, config, kv memory, forcings.
+- common_utils/              the ICON boundary (owned cells, DDP, clock), moving cells between ranks,
+                             the nested ML grids and patches, training bookkeeping;
+- reconstructor_forecaster/  the RF model: plugin, model, config, tokenizer, forcings, kv memory.
 
-Each `plugin.py` is run by ComIn by path (`plugin_list(1)%options`), not imported. They
-import everything else as `messe.*`, which works because the package is installed in the
-Python env (`pip install -e MEssE`).
+ComIn runs ``plugin.py`` by path, not as a module; it imports the rest as ``messe.*`` from the
+editable install (``pip install -e MEssE``).
 """

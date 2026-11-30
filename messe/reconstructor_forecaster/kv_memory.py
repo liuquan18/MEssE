@@ -1,35 +1,18 @@
-"""kNN key/value memory of one local attention block (Wu et al. 2022,
-Memorizing Transformers, `.claude/MEMORIZING TRANSFORMERS.pdf`).
+"""kNN key/value memory of one local attention block (Wu et al. 2022, Memorizing Transformers).
 
-The block attends locally: each backbone cell (token) sends one query against
-the keys of its 13-cell window, itself first, then its 12 neighbours
-(FieldSpaceNN ``seq_len_zoom`` 0 + ``seq_overlap_space``, ``tokens_with_ring``).
-There is one time token, so a cell's key and value describe its whole window
-of time slots.
-
-After each update the block's own-cell keys and values of the live window are
-stored: one entry per sample step, holding every cell and head, stamped with
-the window's last context time. The entries are not re-encoded and carry no
-gradient, so they keep the weights of the update that wrote them.
-
-A window reads the entries stamped within ``span`` seconds before its first
-context step: never its own context steps, never its future. Each cell
-searches the entries of the cells of its window, ``topk`` per head, by cosine
-similarity: queries and keys are L2-normalized (the paper's answer to stale
-keys, section 3.2) and scaled by a learned factor per head. It attends over
-them (V_m) and mixes the result with the block's local attention (V_c) through
-one gate per head, as in the paper's eq. 1-2: g·V_m + (1 - g)·V_c,
-g = sigmoid(gate). The search runs without gradient; only the chosen entries
-are scored again with it, so the backward pass keeps topk keys per query, not
-the whole memory. A window without a visible entry gets V_c alone, exactly the
-block without memory.
+After each update the block's own-cell keys and values of the live window are stored, one entry
+per sample step, stamped with the window's last context time; they keep the weights that wrote
+them. A window reads the entries stamped within ``span`` seconds before its first context step,
+never its own context or its future: per cell and head the ``topk`` most similar keys (cosine,
+the paper's answer to stale keys) of the cells of its attention window. The result is mixed into
+the block's local attention through one gate per head, g·V_m + (1 - g)·V_c. The search runs
+without gradient; only the chosen entries are scored again with it.
 """
 
-from typing import Optional, Sequence, Tuple
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
-
 from fieldspacenn.src.modules.transformer.transformer_base import safe_scaled_dot_product_attention
 
 
@@ -77,7 +60,7 @@ class KVMemory:
         times: Sequence[Sequence[float]],
         gate: torch.Tensor,
         log_scale: torch.Tensor,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The block's attention with memory. ``q``: (windows · cells, heads,
         1, channels), ``k``, ``v``: (windows · cells, heads, w, channels),
         FieldSpaceNN's local layout; ``times``: the valid times of each window,

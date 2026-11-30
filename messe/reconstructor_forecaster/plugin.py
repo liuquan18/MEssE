@@ -1,19 +1,8 @@
-"""ComIn plugin: training RECONSTRUCTOR + FORECASTER (RF) in real time while ICON
-is running.
+"""ComIn plugin: trains the reconstructor and the forecaster (model.py) while ICON runs, one DDP
+rank per ICON work rank and GPU, with the settings of the YAML file named by MESSE_RF_CONFIG.
 
-ICON in R2B8 is running on 32 GPUs, and the AI model is trained on the same
-devices with DDP. The data on each GPU at each time step is accessed through
-ComIn.
-
-ICON is firstly dry run for ``run.dry_run_seconds`` of model time, collecting
-the per-cell mean/std for normalization. After that, every ``run.sample_seconds``
-of model time, the RF is trained.
-
-The forcing fields are ``forcings.icon_fields`` (SST, sea ice), ``forcings.insolation``
-(TOA incoming shortwave flux) and ``forcings.statics``: the orography (ICON's
-surface height, from ComIn's half-level heights), the cell position (cell centre
-as a unit vector on the sphere) and the orientation (which way the backbone cell
-points, up or down).
+Every sample interval of model time: first a dry run for the per-cell mean/std of the field, then
+one update and the forecast for the next sample step, which goes to ``var_predict`` then.
 """
 
 import os
@@ -21,276 +10,229 @@ import shutil
 import time
 
 import comin
+import numpy as np
 import torch
 import torch.distributed as dist
 from fieldspacenn.src.data.normalizer import MeanStdNormalizer
 from mpi4py import MPI
 
-from messe.common_utils.icon_data import (
-    extract_icon_cells,
-    insert_icon_cells,
-    parse_icon_datetime,
-    sample_interval,
-    setup_mpi_dist,
-)
+from messe.common_utils.icon_data import OwnedCells, parse_icon_datetime, sample_interval, start_ddp
 from messe.common_utils.nested_grid import build_ml_grid
 from messe.common_utils.training import RunningMeanStd, mean_stats, save_checkpoint
 from messe.reconstructor_forecaster.config import load_config
 from messe.reconstructor_forecaster.forcings import static_forcings, toa_insolation
-from messe.reconstructor_forecaster.icon_tokenizer import IconTokenizer
+from messe.reconstructor_forecaster.icon_tokenizer import Forcings, IconTokenizer
 from messe.reconstructor_forecaster.model import OnlineReconstructorForecaster
 
-# ----------------------------------------------------------------------------
-# Configuration
-# ----------------------------------------------------------------------------
-CONFIG_PATH = os.environ["MESSE_RF_CONFIG"]
-CONFIG = load_config(CONFIG_PATH)
 DOMAIN_ID = 1
-LEVELS = CONFIG.grid.levels
-FORCING_NAMES = CONFIG.forcings.names
-CHECKPOINT_PATH = os.path.join(os.getcwd(), "saved_models", "fieldspace_rf_online.pt")
-os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
 DEVICE = torch.device("cuda", 0)
-
-# ----------------------------------------------------------------------------
-# Ranks, grids, patches
-# ----------------------------------------------------------------------------
-comm = MPI.Comm.f2py(comin.parallel_get_host_mpi_comm())
-compute_comm, rank, n_ranks, has_gpu = setup_mpi_dist(comm)
-comin.print_info(f"config {CONFIG_PATH}: {CONFIG}")
-if rank == 0:
-    shutil.copy(CONFIG_PATH, os.path.join(os.getcwd(), "rf_config_used.yaml"))
-assert comm.allreduce(int(has_gpu)) == comm.Get_size(), "every ICON work rank needs its own GPU"
-
-domain = comin.descrdata_get_domain(DOMAIN_ID)
-TOKENIZER = IconTokenizer.build(
-    compute_comm,
-    domain.cells,
-    build_ml_grid(CONFIG.grid.dir, LEVELS[0], LEVELS[-1]),
-    LEVELS,
-    CONFIG.grid.ghost_rings,
-    DEVICE,
-)
-for _line in TOKENIZER.summary():
-    comin.print_info(_line)
-CELL_LON, CELL_LAT = TOKENIZER.mgrids[-1]["coords"].to(DEVICE).T  # radian
-STATIC_FORCING = static_forcings(CONFIG.forcings.statics, TOKENIZER, domain.cells, DEVICE)
+SEED = 42
+CHECKPOINT = os.path.abspath(os.path.join("saved_models", "fieldspace_rf_online.pt"))
+READ = comin.COMIN_FLAG_READ | comin.COMIN_FLAG_DEVICE
+WRITE = comin.COMIN_FLAG_WRITE | comin.COMIN_FLAG_DEVICE
 
 
-# ----------------------------------------------------------------------------
-# State
-# ----------------------------------------------------------------------------
-class State:
-    icon_var = None
-    predict_var = None
-    forcing_vars = []
-    first_seconds = None
-    sample_seconds = None  # whole ICON steps
-    normalizer: RunningMeanStd = None  # per cell, of the forecast variable
-    forcing_norm: MeanStdNormalizer = None  # one global mean/std per forcing
-    trainer: OnlineReconstructorForecaster = None
-    step = 0  # sample steps since the dry run
-    forecast = None  # valid at the next sample step
-    log_rows = []
-
-
-def _seconds() -> float:
+def _model_seconds() -> float:
     return parse_icon_datetime(comin.current_get_datetime()).timestamp()
 
 
-def _patch(variables) -> torch.Tensor:
-    """Collective: (n_patch, levels of all variables) of this rank's patch, straight from ICON's GPU memory."""
-    n = domain.cells.ncells
-    columns = [torch.as_tensor(extract_icon_cells(var, n), device=DEVICE).reshape(n, -1).float() for var in variables]
-    return TOKENIZER.gather(torch.cat([torch.empty(n, 0, device=DEVICE), *columns], dim=1))
-
-
-def _global_mean_std(patch: torch.Tensor):
-    """Collective: mean and std of every column over every ICON cell once."""
-    values = patch[: TOKENIZER.n_owned_cells].double()
-    sums = torch.stack([values.sum(dim=0), values.square().sum(dim=0)])
-    torch.cuda.synchronize()  # MPI does not wait for the CUDA stream that wrote sums
-    compute_comm.Allreduce(MPI.IN_PLACE, sums)
-    mean, mean_square = sums / compute_comm.allreduce(len(values))
-    return mean.float(), (mean_square - mean**2).clamp(min=1e-12).sqrt().float()
-
-
-def _forcing(seconds: float, icon_forcing: torch.Tensor) -> torch.Tensor:
-    """(n_patch, len(FORCING_NAMES)) physical forcings at ``seconds``. ICON's
-    fields are only known now: ``icon_forcing`` serves later times too."""
-    columns = [icon_forcing]
-    if CONFIG.forcings.insolation:
-        columns.append(toa_insolation(seconds, CELL_LON, CELL_LAT)[:, None])
-    return torch.cat(columns + [STATIC_FORCING], dim=1)
-
-
-def _trainer(seconds: float, icon_forcing: torch.Tensor) -> OnlineReconstructorForecaster:
-    """Collective: the forcings' global mean/std at ``seconds``, then the
-    trainer, from the checkpoint if there is one."""
-    std = State.normalizer.stats.std
-    comin.print_info(
-        f"dry run done at {comin.current_get_datetime()}: per-cell mean/std of {CONFIG.run.icon_var} from "
-        f"{State.normalizer.count} samples (rank 0 std {float(std.min()):.3g}-{float(std.max()):.3g}); "
-        f"training starts once {CONFIG.forecaster.n_context} sample steps of context are cached"
-    )
-    mean, std = _global_mean_std(_forcing(seconds, icon_forcing))
-    comin.print_info("forcings (mean±std over all cells): " + " ".join(
-        f"{name}={m:.4g}±{s:.4g}" for name, m, s in zip(FORCING_NAMES, mean.tolist(), std.tolist())))
-    flat = [name for name, m, s in zip(FORCING_NAMES, mean.tolist(), std.tolist()) if s <= 1e-6 * (1 + abs(m))]
-    if flat:
-        raise RuntimeError(f"forcings without spread over the globe, read wrongly? {flat}")
-    State.forcing_norm = MeanStdNormalizer({"mean": mean, "std": std}, {})
-
-    trainer = OnlineReconstructorForecaster(
-        TOKENIZER.mgrids,
-        LEVELS,
-        CONFIG.grid.latent_level,
-        n_owned=TOKENIZER.n_owned_tokens,
-        device=DEVICE,
-        **CONFIG.trainer_kwargs(State.sample_seconds),
-    )
-    if os.path.exists(CHECKPOINT_PATH):
-        ckpt = torch.load(CHECKPOINT_PATH, map_location=DEVICE, weights_only=False)
-        trainer.model.load_state_dict(ckpt["model_state_dict"])
-        trainer.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        State.step = trainer.n_updates = ckpt["step"]
-        comin.print_info(f"restored {CHECKPOINT_PATH} at step {State.step}")
-    n_recon = sum(p.numel() for p in trainer.model.reconstructor.parameters())
-    n_forecast = sum(p.numel() for p in trainer.model.forecaster.parameters())
-    comin.print_info(f"reconstructor {n_recon:,} / forecaster {n_forecast:,} parameters")
-    return trainer
-
-
-def _start_sampling(now: float) -> None:
-    """The first callback: the sample interval in whole ICON steps, and what
-    the config's model times mean in sample steps."""
-    State.first_seconds = now
-    stride, State.sample_seconds = sample_interval(CONFIG.run.sample_seconds, comin.descrdata_get_timesteplength(DOMAIN_ID))
-    comin.print_info(f"sampling every {stride} ICON steps = {State.sample_seconds} s")
-    n_dry = int(CONFIG.run.dry_run_seconds // State.sample_seconds)
-    comin.print_info(f"dry run: {n_dry} sample steps = {n_dry * stride} ICON steps = {n_dry * State.sample_seconds:.0f} s")
-    n_replay = int(CONFIG.forecaster.replay_seconds // State.sample_seconds)
-    comin.print_info(
-        f"latent replay: keeps the last {n_replay} windows = {n_replay * State.sample_seconds:.0f} s "
-        f"({n_replay + CONFIG.forecaster.n_context} latents, each stored once), "
-        f"draws {CONFIG.forecaster.replay_batch} per update; windows from the first "
-        f"{CONFIG.forecaster.replay_warmup_seconds:.0f} s after the dry run are never replayed"
-    )
-    kwargs = CONFIG.trainer_kwargs(State.sample_seconds)
-    comin.print_info(
-        f"key/value memory (last forecaster block): keeps {kwargs['memory_size']} sample steps; a window reads "
-        f"the top {kwargs['memory_topk']} entries of each cell's 13-cell window from the "
-        f"{CONFIG.forecaster.memory_seconds:.0f} s before its context, through a gate with learning rate "
-        f"{kwargs['lr_memory_gate']:g}; the first {kwargs['memory_warmup']} updates are not stored"
-        if kwargs["memory_size"]
-        else "key/value memory: off"
-    )
-
-
-def _score_and_write(patch: torch.Tensor):
-    """Collective: the RMSE of the forecast made one sample step ago against
-    ``patch``, then that forecast into ``var_predict``; None without a forecast."""
-    if State.forecast is None:
-        return None
-    error = State.forecast - patch
-    insert_icon_cells(TOKENIZER.scatter(State.forecast).double(), State.predict_var, indices=TOKENIZER.owned_rows)
-    return float(error[: TOKENIZER.n_owned_cells].square().mean().sqrt())
-
-
-def _train_and_forecast(patch: torch.Tensor, icon_forcing: torch.Tensor, now: float):
-    """One update on ``patch`` at ``now``, then the forecast for the next
-    sample step. Returns the update's losses (empty while the context fills)
-    and its wall time."""
+def _synchronized_clock() -> float:
     torch.cuda.synchronize()
-    start = time.perf_counter()
-    then = now + State.sample_seconds
-    levels = TOKENIZER.split(State.normalizer.normalize(patch))
-    stats = State.trainer.train_step(levels, _forcing_levels(now, icon_forcing), now)
-    increment = State.trainer.predict_increment(then, _forcing_levels(then, icon_forcing))
-    torch.cuda.synchronize()
-    State.forecast = None if increment is None else patch + TOKENIZER.join(increment) * State.normalizer.stats.std
-    return stats, time.perf_counter() - start
+    return time.perf_counter()
 
 
-def _forcing_levels(seconds: float, icon_forcing: torch.Tensor):
-    return TOKENIZER.means(State.forcing_norm.normalize(_forcing(seconds, icon_forcing)))
+class Plugin:
+    def __init__(self, config_path: str):
+        self.config = config = load_config(config_path)
+        self.comm = MPI.Comm.f2py(comin.parallel_get_host_mpi_comm()).Dup()
+        start_ddp(self.comm)
+        comin.print_info(f"config {config_path}: {config}")
+        if self.comm.Get_rank() == 0:
+            shutil.copy(config_path, "rf_config_used.yaml")
 
+        cells = comin.descrdata_get_domain(DOMAIN_ID).cells
+        levels = config.grid.levels
+        self.icon_cells = OwnedCells.of_domain(cells, DEVICE)
+        ml_grid = build_ml_grid(config.grid.dir, levels[0], levels[-1])
+        self.tokenizer = IconTokenizer.build(self.comm, self.icon_cells, ml_grid, levels, config.grid.ghost_rings)
+        for line in self.tokenizer.summary():
+            comin.print_info(line)
+        self.lon, self.lat = self.tokenizer.mgrids[-1]["coords"].to(DEVICE).T
+        surface_height = np.asarray(cells.hhl)[:, -1]
+        self.static_forcing = static_forcings(config.forcings.statics, self.tokenizer, self.icon_cells, surface_height)
 
-def _level_name(zoom: int) -> str:
-    return f"{'R2B' if zoom == 0 else 'r'}{LEVELS[0] + zoom}"
+        self.start = _model_seconds()
+        stride, self.sample_seconds = sample_interval(config.run.sample_seconds, comin.descrdata_get_timesteplength(DOMAIN_ID))
+        self.normalizer = RunningMeanStd(self._steps(config.run.dry_run_seconds))
+        self.forcing_normalizer: MeanStdNormalizer | None = None
+        torch.manual_seed(SEED)
+        self.trainer = OnlineReconstructorForecaster(
+            self.tokenizer.mgrids, config, self.sample_seconds, DEVICE, n_owned=self.tokenizer.n_owned_tokens
+        )
+        self.step = self._restore()
+        self.forecast: torch.Tensor | None = None
+        self.log_rows: list[dict] = []
+        self._describe(stride)
 
+        self.icon_var = self.predict_var = None
+        self.forcing_vars = []
+        comin.var_request_add(("var_predict", DOMAIN_ID), lmodexclusive=True)
+        comin.request_metadata(("var_predict", DOMAIN_ID)).update(zaxis_id=comin.COMIN_ZAXIS_2D)
 
-def _per_level(values: dict) -> str:
-    return " ".join(f"{_level_name(z)}={v:.4g}" for z, v in values.items())
+    def _steps(self, seconds: float) -> int:
+        return int(seconds // self.sample_seconds)
 
+    def _restore(self) -> int:
+        """The trainer from the checkpoint, if there is one; the sample step to go on from."""
+        if not os.path.exists(CHECKPOINT):
+            return 0
+        checkpoint = torch.load(CHECKPOINT, map_location=DEVICE)
+        self.trainer.load_state_dict(checkpoint)
+        comin.print_info(f"restored {CHECKPOINT} at step {checkpoint['step']}")
+        return checkpoint["step"]
 
-def _log(row: dict) -> None:
-    """Collects ``row``; every ``run.log_seconds`` logs the means of the rows."""
-    State.log_rows.append(row)
-    if len(State.log_rows) < max(1, int(CONFIG.run.log_seconds // State.sample_seconds)):
-        return
-    means = mean_stats(State.log_rows)
-    State.log_rows.clear()
-    losses = " ".join(f"{key}[{_per_level(means[key])}]" for key in ("recon", "state_ms", "latent_mse", "latent_persist"))
-    if "memory" in means:
-        losses += " memory[" + " ".join(f"{key}={value:.4g}" for key, value in means["memory"].items()) + "]"
-    comin.print_info(
-        f"step={State.step} fc_rmse={means['fc_rmse']:.4f} {losses} "
-        f"train_s={means['train_s']:.2f} torch_peak_GiB={torch.cuda.max_memory_allocated() / 2**30:.1f}"
-    )
+    def _describe(self, stride: int) -> None:
+        f, s = self.config.forecaster, self.sample_seconds
+        n_dry, n_replay, n_memory = self.normalizer.n_samples, self._steps(f.replay_seconds), self._steps(f.memory_seconds)
+        model = self.trainer.model
+        comin.print_info(f"sampling every {stride} ICON steps = {s} s")
+        comin.print_info(f"dry run: {n_dry} sample steps = {n_dry * stride} ICON steps = {n_dry * s:.0f} s")
+        comin.print_info(
+            f"latent replay: keeps the last {n_replay} windows = {n_replay * s:.0f} s "
+            f"({n_replay + f.n_context} latents, each stored once), draws {f.replay_batch} per update; "
+            f"windows from the first {f.replay_warmup_seconds:.0f} s after the dry run are never replayed"
+        )
+        comin.print_info(
+            f"key/value memory (last forecaster block): reads the top {f.memory_topk} entries of each cell's "
+            f"13-cell window from the {n_memory} sample steps before its context, gate learning rate {f.memory_gate_lr:g}"
+            if model.forecaster.memory is not None
+            else "key/value memory: off"
+        )
+        n_recon = sum(p.numel() for p in model.reconstructor.parameters())
+        n_forecast = sum(p.numel() for p in model.forecaster.parameters())
+        comin.print_info(f"reconstructor {n_recon:,} / forecaster {n_forecast:,} parameters")
 
+    # --- ComIn entry points ------------------------------------------------------------------
 
-def _save_checkpoint() -> None:
-    norm = State.normalizer.stats
-    extra = {"norm_mean": norm.mean, "norm_std": norm.std}
-    extra.update(forcings=FORCING_NAMES, forcing_mean=State.forcing_norm.mean, forcing_std=State.forcing_norm.std)
-    save_checkpoint(State.trainer, CHECKPOINT_PATH, rank, State.step, extra)
-    comin.print_info(f"checkpoint at step {State.step}, {comin.current_get_datetime()}: {CHECKPOINT_PATH}")
+    def get_variables(self) -> None:
+        ep = [comin.EP_ATM_WRITE_OUTPUT_BEFORE]
+        self.icon_var = comin.var_get(ep, (self.config.run.icon_var, DOMAIN_ID), READ)
+        self.predict_var = comin.var_get(ep, ("var_predict", DOMAIN_ID), WRITE)
+        self.forcing_vars = [comin.var_get(ep, (name, DOMAIN_ID), READ) for name in self.config.forcings.icon_fields]
 
+    def sample_step(self) -> None:
+        """Every ICON rank sees the same model time, so all take the same branches, as the
+        collectives need."""
+        now = _model_seconds()
+        if round(now - self.start) % self.sample_seconds:
+            return
+        field = self.tokenizer.gather(self.icon_cells.read(self.icon_var))
+        if not self.normalizer.update(field):
+            return
+        icon_forcing = self.tokenizer.gather(self.icon_cells.read(*self.forcing_vars))
+        if self.forcing_normalizer is None:
+            self.forcing_normalizer = self._start_training(now, icon_forcing)
+        fc_rmse = self._write_forecast(field)
 
-# ----------------------------------------------------------------------------
-# Callbacks
-# ----------------------------------------------------------------------------
-comin.var_request_add(("var_predict", DOMAIN_ID), lmodexclusive=True)
-comin.request_metadata(("var_predict", DOMAIN_ID)).update(zaxis_id=comin.COMIN_ZAXIS_2D)
+        start = _synchronized_clock()
+        levels = self.tokenizer.split(self.normalizer.normalize(field))
+        stats = self.trainer.train_step(levels, self._forcing_levels(now, icon_forcing), now)
+        self.forecast = self._next_forecast(field, icon_forcing, now + self.sample_seconds)
+        train_s = _synchronized_clock() - start
 
+        if stats:
+            self._log({**stats, "fc_rmse": fc_rmse, "train_s": train_s})
+        self.step += 1
+        if self.step % max(1, self._steps(self.config.run.save_interval_seconds)) == 0:
+            self._save_checkpoint()
 
-@comin.EP_SECONDARY_CONSTRUCTOR
-def sec_ctor():
-    ep = [comin.EP_ATM_WRITE_OUTPUT_BEFORE]
-    State.icon_var = comin.var_get(ep, (CONFIG.run.icon_var, DOMAIN_ID), comin.COMIN_FLAG_READ | comin.COMIN_FLAG_DEVICE)
-    State.predict_var = comin.var_get(ep, ("var_predict", DOMAIN_ID), comin.COMIN_FLAG_WRITE | comin.COMIN_FLAG_DEVICE)
-    State.forcing_vars = [comin.var_get(ep, (name, DOMAIN_ID), comin.COMIN_FLAG_READ | comin.COMIN_FLAG_DEVICE) for name in CONFIG.forcings.icon_fields]
-
-
-@comin.EP_ATM_WRITE_OUTPUT_BEFORE
-def sample_step():
-    """Once per sample interval of model time. All ranks see the same ICON
-    time, so they take the same branches, as the collectives and DDP need."""
-    now = _seconds()
-    if State.first_seconds is None:
-        _start_sampling(now)
-    if round(now - State.first_seconds) % State.sample_seconds:
-        return
-    patch = _patch([State.icon_var])
-    if State.normalizer is None:
-        State.normalizer = RunningMeanStd(patch.shape, int(CONFIG.run.dry_run_seconds // State.sample_seconds), DEVICE)
-    if not State.normalizer.update(patch):
-        return
-
-    icon_forcing = _patch(State.forcing_vars)
-    if State.trainer is None:
-        State.trainer = _trainer(now, icon_forcing)
-    fc_rmse = _score_and_write(patch)
-    stats, train_s = _train_and_forecast(patch, icon_forcing, now)
-    if stats:
-        _log({**stats, "fc_rmse": fc_rmse, "train_s": train_s})
-    State.step += 1
-    if State.step % max(1, int(CONFIG.run.save_interval_seconds // State.sample_seconds)) == 0:
-        _save_checkpoint()
-
-
-@comin.EP_DESTRUCTOR
-def destructor():
-    if dist.is_initialized():
+    def close(self) -> None:
         dist.destroy_process_group()
+        self.comm.Free()
+
+    # --- one sample step ---------------------------------------------------------------------
+
+    def _forcings(self, seconds: float, icon_forcing: torch.Tensor) -> torch.Tensor:
+        """(n_cells, n_forcings) at ``seconds``. ICON's own fields are only known now."""
+        insolation = [toa_insolation(seconds, self.lon, self.lat)[:, None]] if self.config.forcings.insolation else []
+        return torch.cat([icon_forcing, *insolation, self.static_forcing], dim=1)
+
+    def _forcing_levels(self, seconds: float, icon_forcing: torch.Tensor) -> Forcings:
+        return self.tokenizer.means(self.forcing_normalizer.normalize(self._forcings(seconds, icon_forcing)))
+
+    def _start_training(self, now: float, icon_forcing: torch.Tensor) -> MeanStdNormalizer:
+        """Collective: the normalizer of the forcings, one mean/std each over the globe."""
+        std = self.normalizer.std
+        comin.print_info(
+            f"dry run done at {comin.current_get_datetime()}: per-cell mean/std of {self.config.run.icon_var} from "
+            f"{self.normalizer.count} samples (rank 0 std {float(std.min()):.3g}-{float(std.max()):.3g}); "
+            f"training starts once {self.config.forecaster.n_context} sample steps of context are cached"
+        )
+        mean, std = self._global_mean_std(self._forcings(now, icon_forcing))
+        columns = list(zip(self.config.forcings.names, mean.tolist(), std.tolist(), strict=True))
+        comin.print_info("forcings (mean±std over all cells): " + " ".join(f"{n}={m:.4g}±{s:.4g}" for n, m, s in columns))
+        if flat := [name for name, m, s in columns if s <= 1e-6 * (1 + abs(m))]:
+            raise RuntimeError(f"forcings without spread over the globe, read wrongly? {flat}")
+        return MeanStdNormalizer({"mean": mean, "std": std}, {})
+
+    def _global_mean_std(self, field: torch.Tensor):
+        """Collective: mean and std of every column over all ICON cells."""
+        owned = field[: self.tokenizer.n_owned_cells].double()
+        sums = torch.stack([owned.sum(dim=0), owned.square().sum(dim=0)]).cpu().numpy()
+        self.comm.Allreduce(MPI.IN_PLACE, sums)
+        mean, mean_square = torch.from_numpy(sums).to(DEVICE) / self.comm.allreduce(len(owned))
+        return mean.float(), (mean_square - mean**2).clamp(min=1e-12).sqrt().float()
+
+    def _write_forecast(self, field: torch.Tensor) -> float | None:
+        """Collective: the forecast made one sample step ago into ``var_predict``; its RMSE
+        against ``field``, None without one."""
+        if self.forecast is None:
+            return None
+        self.icon_cells.write(self.predict_var, self.tokenizer.scatter(self.forecast))
+        error = (self.forecast - field)[: self.tokenizer.n_owned_cells]
+        return float(error.square().mean().sqrt())
+
+    def _next_forecast(self, field: torch.Tensor, icon_forcing: torch.Tensor, seconds: float) -> torch.Tensor | None:
+        increment = self.trainer.predict_increment(seconds, self._forcing_levels(seconds, icon_forcing))
+        return None if increment is None else field + self.tokenizer.join(increment) * self.normalizer.std
+
+    def _level_name(self, zoom: int) -> str:
+        return f"{'R2B' if zoom == 0 else 'r'}{self.config.grid.levels[0] + zoom}"
+
+    def _log(self, row: dict) -> None:
+        """One line per ``run.log_seconds``, the means of the rows since the last one."""
+        self.log_rows.append(row)
+        if len(self.log_rows) < max(1, self._steps(self.config.run.log_seconds)):
+            return
+        means = mean_stats(self.log_rows)
+        self.log_rows.clear()
+
+        def per_level(key):
+            return f"{key}[" + " ".join(f"{self._level_name(z)}={v:.4g}" for z, v in means[key].items()) + "]"
+
+        losses = " ".join(per_level(key) for key in ("recon", "state_ms", "latent_mse", "latent_persist"))
+        if "memory" in means:
+            losses += " memory[" + " ".join(f"{key}={value:.4g}" for key, value in means["memory"].items()) + "]"
+        comin.print_info(
+            f"step={self.step} fc_rmse={means['fc_rmse']:.4f} {losses} "
+            f"train_s={means['train_s']:.2f} torch_peak_GiB={torch.cuda.max_memory_allocated() / 2**30:.1f}"
+        )
+
+    def _save_checkpoint(self) -> None:
+        if self.comm.Get_rank() == 0:
+            save_checkpoint(CHECKPOINT, {
+                **self.trainer.state_dict(),
+                "step": self.step,
+                "norm_mean": self.normalizer.mean,
+                "norm_std": self.normalizer.std,
+                "forcings": self.config.forcings.names,
+                "forcing_mean": self.forcing_normalizer.mean,
+                "forcing_std": self.forcing_normalizer.std,
+            })
+        comin.print_info(f"checkpoint at step {self.step}, {comin.current_get_datetime()}: {CHECKPOINT}")
+
+
+plugin = Plugin(os.environ["MESSE_RF_CONFIG"])
+comin.EP_SECONDARY_CONSTRUCTOR(plugin.get_variables)
+comin.EP_ATM_WRITE_OUTPUT_BEFORE(plugin.sample_step)
+comin.EP_DESTRUCTOR(plugin.close)
