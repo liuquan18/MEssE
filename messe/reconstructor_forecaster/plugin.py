@@ -61,7 +61,7 @@ class Plugin:
         surface_height = np.asarray(cells.hhl)[:, -1]
         self.static_forcing = static_forcings(config.forcings.statics, self.tokenizer, self.icon_cells, surface_height)
 
-        self.start = _model_seconds()
+        self.start = parse_icon_datetime(comin.descrdata_get_simulation_interval().run_start).timestamp()
         stride, self.sample_seconds = sample_interval(config.run.sample_seconds, comin.descrdata_get_timesteplength(DOMAIN_ID))
         self.normalizer = RunningMeanStd(self._steps(config.run.dry_run_seconds))
         self.forcing_normalizer: MeanStdNormalizer | None = None
