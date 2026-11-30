@@ -1,5 +1,5 @@
 # Model Essence Extractor (MEssE)
-A framework for pretraining surrogate AI models online for km-scale ICON simulations. Documentation and Demo are available in the [overview](./docs/overview.md) page.
+A framework for pretraining surrogate AI models online for km-scale ICON simulations. 
 
 # Structure
 ```text
