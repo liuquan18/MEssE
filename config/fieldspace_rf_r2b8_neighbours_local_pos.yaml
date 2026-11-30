@@ -1,4 +1,4 @@
-# RF plugin (comin_plugin_torch/fieldspace_RF_plugin.py) at R2B8, the current main configuration:
+# RF plugin (messe/reconstructor_forecaster/plugin.py) at R2B8, the current main configuration:
 # ICON's neighbours (canonical cell order, token overlap, ghost cells, orientation), local attention in
 # the reconstructor, and the cell position as a forcing (branch lon_lat). Otherwise as
 # fieldspace_rf_r2b8.yaml (job 28662600). The runscript points to this file with MESSE_RF_CONFIG.
@@ -15,17 +15,13 @@ grid:
   dir: /pool/data/ICON/grids/mpim   # Earth_IcosS_* files, nested at every level
   levels: [4, 6, 7, 8]           # R2B levels, backbone first; the last must be ICON's grid
   latent_level: 6                # each residual level finer than this is folded into the next coarser one
-  canonical_order: true          # every R2B4 cell has its cells at the same places, 12 neighbours per cell
   ghost_rings: 1                 # a patch also holds the R2B4 cells of other ranks that touch its own
 
 forcings:                        # condition the blocks, not compressed; one global mean/std each
   icon_fields: [ts_wtr, sic]     # SST (water tile) and sea ice from ICON's GPU memory, each sample step
   insolation: true               # TOA incoming shortwave, computed from time and cell centres
-  statics: [oromea]              # from static_file, once at startup (ComIn's orog reads zero)
-  static_file: bc_land_sso.nc    # relative to the run directory, comin bug, we use comin instead of reading in the v1.00
-  position: true                 # cell centre as a unit vector, columns cos_lat_cos_lon, cos_lat_sin_lon, sin_lat
-  orientation: true              # which way each R2B4 cell is turned, columns frame_north, frame_east
-  reconstructor: [ts_wtr, sic, oromea, cos_lat_cos_lon, cos_lat_sin_lon, sin_lat, frame_north, frame_east]   # no clock: job 28418236; the forecaster gets all of them
+  statics: [orography, position, orientation]   # never change: orography = ICON's surface height (domain.cells.hhl), position, orientation
+  reconstructor: [ts_wtr, sic, orography, cos_lat_cos_lon, cos_lat_sin_lon, sin_lat, frame_north, frame_east]   # no clock: job 28418236; the forecaster gets all of them
 
 blocks:                          # every attention and compress block of both models
   att_dim: 128

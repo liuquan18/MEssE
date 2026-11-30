@@ -218,13 +218,14 @@ def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
     """One reconstructor-style attention block (tokens on zoom 0, fields on zooms 0 and 1) with
     random weights, so its gates are open: a change in one token's cells reaches, with local
     attention, exactly that token and its 12 neighbours; with global attention, every token."""
-    from fieldspace_RF_online import _BlockConfigs, _sample_configs
+    from messe.reconstructor_forecaster.icon_tokenizer import sample_configs
+    from messe.reconstructor_forecaster.model import BlockConfigs
     from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model, create_encoder_decoder_block
 
     torch.manual_seed(0)
     mgrid = canonical_mgrid(*icosahedral_grid(3), 2)  # zoom 0: 320 tokens, zoom 1: 1280 cells
     layers = MG_base_model(mgrid).grid_layers
-    configs = _BlockConfigs(16, 4, 16, 8, 0, attention=scope)
+    configs = BlockConfigs(16, 4, 16, 8, 0, scope=scope)
     block = create_encoder_decoder_block(configs.attention([0, 1]), [0, 1], [1, 1], [1], grid_layers=layers, n_head_channels=4)
     with torch.no_grad():
         for p in block.parameters():
@@ -233,7 +234,7 @@ def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
     def run(x):
         emb = {"TimeEmbedder": {z: torch.zeros(1, 1) for z in (0, 1)}}
         with torch.no_grad():
-            return block([{z: t.clone() for z, t in x.items()}], sample_configs=_sample_configs(1, 0, [0, 1]), emb_groups=[emb])[0]
+            return block([{z: t.clone() for z, t in x.items()}], sample_configs=sample_configs(1, 0, [0, 1]), emb_groups=[emb])[0]
 
     x = {z: torch.randn(1, 1, 1, 320 * 4**z, 1, 1) for z in (0, 1)}
     token = int(torch.nonzero(~mgrid[0]["adjc_mask"].any(1))[0])  # a token with all 12 neighbours
@@ -257,14 +258,14 @@ def test_local_forecaster_links_old_time_tokens_to_the_forecast_in_the_window_on
     cell and its 12 neighbours. With token_len_time 3 the oldest slot is in the other time token
     than the forecast, so it gets there only by attention over time tokens; with 6 (packed) it is
     in the forecast's own token."""
-    from fieldspace_RF_online import Forecaster, _BlockConfigs
+    from messe.reconstructor_forecaster.model import BlockConfigs, Forecaster
     from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model
 
     torch.manual_seed(0)
     mgrid = canonical_mgrid(*icosahedral_grid(3), 2)  # zoom 0: 320 tokens, zoom 1: 1280 cells
     layers = MG_base_model(mgrid).grid_layers
     n_context = 5
-    model = Forecaster(layers, {0: 1, 1: 1}, n_context, 1, _BlockConfigs(16, 4, 16, 8, 0, attention="local"), token_len_time)
+    model = Forecaster(layers, {0: 1, 1: 1}, n_context, 1, BlockConfigs(16, 4, 16, 8, 0, scope="local"), token_len_time)
     with torch.no_grad():
         for p in model.parameters():
             p.normal_(0, 0.3)
@@ -285,10 +286,11 @@ def test_local_forecaster_links_old_time_tokens_to_the_forecast_in_the_window_on
     assert reached == set(mgrid[0]["adjc"][token].tolist())
 
 
-def test_forecaster_token_len_time_must_divide_the_slots():
-    from fieldspace_RF_online import Forecaster, _BlockConfigs
+@pytest.mark.parametrize("token_len_time", [4, 0, 12])
+def test_forecaster_token_len_time_must_divide_the_slots(token_len_time):
+    from messe.reconstructor_forecaster.model import BlockConfigs, Forecaster
     from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model
 
     layers = MG_base_model(canonical_mgrid(*icosahedral_grid(2), 2)).grid_layers
     with pytest.raises(ValueError, match="must divide n_context \\+ 1 = 6"):
-        Forecaster(layers, {0: 1, 1: 1}, 5, 1, _BlockConfigs(16, 4, 16, 8, 0), token_len_time=4)
+        Forecaster(layers, {0: 1, 1: 1}, 5, 1, BlockConfigs(16, 4, 16, 8, 0), token_len_time=token_len_time)
