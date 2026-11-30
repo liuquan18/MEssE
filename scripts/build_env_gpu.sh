@@ -43,9 +43,8 @@ ICON_DIR_NAME=icon-model
 git clone --recursive https://git.gitlab.dkrz.de/icon/icon-model.git $SRC_DIR/$ICON_DIR_NAME
 
 
-# out-of-source builds for icon
-ICON_BUILD_DIR=$BUILD_DIR/$ICON_DIR_NAME
-mkdir -p $ICON_BUILD_DIR
+# out-of-source build for icon, directly in build_dir (experiments go to build_dir/experiments)
+ICON_BUILD_DIR=$BUILD_DIR
 pushd $ICON_BUILD_DIR
 $SRC_DIR/$ICON_DIR_NAME/config/dkrz/levante.gpu.nvhpc-24.7 --enable-comin --enable-yac --disable-quincy --disable-rte-rrtmgp --enable-bundled-python="comin,mtime"  --disable-silent-rules \
     PYTHON=$PY_ENV_DIR/bin/python3  

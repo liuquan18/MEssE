@@ -7,7 +7,7 @@ IFS=$'\n\t'
 usage() {
     cat >&2 << EOF
 Usage: $0 <ICON_DIR> <MKEXP_CONFIG> <COMIN_PLUGIN_SCRIPT> <LEVANTE_ACCOUNT> <EXPERIMENT_NAME> [NUM_NODES] [KEY=VALUE ...]
-  ICON_DIR:             ICON base directory with src_code/icon-model, build_dir/icon-model and py_env
+  ICON_DIR:             ICON base directory with src_code/icon-model, build_dir (the ICON build) and py_env
                         (as made by build_env_gpu.sh), e.g. /work/mh0033/m300883/Project_week_global/ICON
   MKEXP_CONFIG:         mkexp experiment config, e.g. MEssE/scripts/amip-aes_R2B8_gpu.config
   COMIN_PLUGIN_SCRIPT:  Path to the ComIn plugin Python script
@@ -55,7 +55,7 @@ for arg in "$@"; do
 done
 
 ICON_SRC_DIR="${ICON_DIR}/src_code/icon-model"
-ICON_BUILD_DIR="${ICON_DIR}/build_dir/icon-model"
+ICON_BUILD_DIR="${ICON_DIR}/build_dir"
 PYTHON="${ICON_DIR}/py_env/bin/python3"
 PYTHON_ADAPTER_LIB="${ICON_BUILD_DIR}/externals/comin/build/_icon/plugins/python_adapter/libpython_adapter.so"
 
