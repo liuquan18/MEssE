@@ -35,7 +35,7 @@ from messe.reconstructor_forecaster.model import (
     OnlineReconstructorForecaster,
     autoencoder_configs,
 )
-from MEssE.messe.reconstructor_forecaster.latent_replay import Window
+from messe.reconstructor_forecaster.latent_replay import Window
 
 LEVELS, LATENT_LEVEL, N_CONTEXT, NLEV = [0, 2, 3, 4], 2, 3, 1
 N_FORCINGS = 2

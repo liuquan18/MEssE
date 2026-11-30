@@ -2,7 +2,7 @@
 
 import torch
 
-from MEssE.messe.reconstructor_forecaster.latent_replay import ReplayBuffer
+from messe.reconstructor_forecaster.latent_replay import ReplayBuffer
 
 T0, DT = 1.78e9, 600.0
 

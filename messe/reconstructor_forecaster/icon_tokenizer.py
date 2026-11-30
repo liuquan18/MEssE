@@ -1,7 +1,7 @@
 """The ICON cells of a rank <-> the multi-scale fields of its model patch, the input that
 FieldSpaceNN's datasets make with `encode_zooms`.
 
-A token is one backbone cell (e.g. R2B4) with all its finer cells. It goes to the rank that
+A token is one backbone cell (e.g. R2B4) with all its finer cell residuals. It goes to the rank that
 owns most of its finest cells in ICON's decomposition. A rank's patch is its tokens, then
 (``ghost_rings``) the other ranks' tokens that touch them, each in ML order::
 

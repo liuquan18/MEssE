@@ -39,10 +39,9 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from messe.reconstructor_forecaster.config import BlocksConfig, Config, ForecasterConfig, ReconstructorConfig
 from messe.reconstructor_forecaster.icon_tokenizer import Forcings, Levels, sample_configs
 from messe.reconstructor_forecaster.kv_memory import KVMemory
-from MEssE.messe.reconstructor_forecaster.latent_replay import ReplayBuffer, Window, append_slot, stack_windows
+from messe.reconstructor_forecaster.latent_replay import ReplayBuffer, Window, append_slot, stack_windows
 
-# FieldSpaceNN's TimeEmbedder periods [days] without the 7-day one: the atmosphere has no weekly
-# cycle, and it let the model recall what it learned at the same weekday phase (job 28401149).
+# FieldSpaceNN's TimeEmbedder periods [days] without the 7-day one
 _TIME_SCALES_DAYS = [1.0, 30.4375, 365.25]
 
 
