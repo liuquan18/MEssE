@@ -57,13 +57,16 @@ reconstructor:
 #   MEMORY   (last block only, as the paper's one kNN layer near the top; kv_memory.py):
 #     stored:  after each update, every cell's own key and value of the live window, stamped with its last
 #              context time: one entry per cell per sample step (144 per day). Not re-encoded, no gradient.
-#     read:    every window (live, replayed, the written forecast) searches, per cell and head, the entries of
-#              its 13-cell window stamped within memory_seconds before its first context step (13 x 144 = 1,872
-#              candidates per day), takes the memory_topk with the largest cosine of query and key (both
-#              L2-normalized, paper section 3.2) and attends over them with a learned scale per head.
+#     read:    only by the live window and the written forecast. Replayed windows get the local attention
+#              alone: the entries before their context were written by weights up to the replay span old.
+#              Per cell and head: the entries of its 13-cell window stamped within memory_seconds before
+#              its first context step (13 x 144 = 1,872 candidates per day), the memory_topk with the largest cosine of
+#              query and key (both L2-normalized, paper section 3.2), attended with a learned scale per head.
 #     mixed:   g * memory + (1 - g) * local attention, one gate g = sigmoid(b) per head, b = 0 at start.
-#     ring:    fixed length n_context + replay + memory steps, so the oldest replayable window still sees its
-#              whole day; the first memory_warmup_seconds after the dry run are not stored, as for replay.
+#     ring:    fixed length n_context + memory steps, the live window's whole day; the first
+#              memory_skip_seconds after the dry run are not stored, as for replay.
+#   Learning rates ramp up linearly: the reconstructor and forecaster from the first update, the gates
+#   and score scales from the first update that reads the memory (memory_gate_lr_warmup_seconds).
 #   Weights are shared by all cells.
 forecaster:
   n_blocks: 2                    # FieldSpaceNN attention blocks; the last one reads the memory
@@ -72,10 +75,12 @@ forecaster:
   token_overlap_space: true      # a token also holds the ring of cells touching it: R2B4 12, r6 30 per slot
   attention: local               # global: all tokens of the patch; local: itself + its 12 neighbouring R2B4 cells
   lr: 2.0e-4
+  lr_warmup_seconds: 180000      # linear ramp from the first update, 300 updates at 600 s, as the reconstructor
   replay_seconds: 864000         # model time of windows kept: 10 days; 0 = off
-  replay_warmup_seconds: 172800  # windows touching the first 2 days after the dry run are never drawn
+  replay_skip_seconds: 172800    # windows touching the first 2 days after the dry run are never drawn
   replay_batch: 10               # windows drawn per update, on top of the live one
   memory_seconds: 86400          # memory searched before each window's context: 1 day; 0 = off
-  memory_warmup_seconds: 172800  # updates in the first 2 days after the dry run are not stored, as for replay
+  memory_skip_seconds: 172800    # updates in the first 2 days after the dry run are not stored, as for replay
   memory_topk: 32                # entries read per cell and head
   memory_gate_lr: 1.0e-2         # learning rate of the memory gates and score scales
+  memory_gate_lr_warmup_seconds: 86400  # linear ramp over the first 144 updates that read the memory

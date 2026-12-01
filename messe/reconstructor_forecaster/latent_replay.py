@@ -33,11 +33,11 @@ def append_slot(forcings: Forcings, slot: Forcings) -> Forcings:
 class ReplayBuffer:
     """Frozen latents, forecaster forcings and valid times of the last ``n_context + size``
     sample steps, each stored once. The newest ``n_context`` are the live context; every older
-    step is the target of a stored window. Windows touching the first ``warmup`` steps, encoded
+    step is the target of a stored window. Windows touching the first ``skip`` steps, encoded
     before the reconstructor had trained, are never drawn."""
 
-    def __init__(self, n_context: int, size: int, batch: int, generator: torch.Generator, warmup: int = 0):
-        self.n_context, self.batch, self.warmup = n_context, batch, warmup
+    def __init__(self, n_context: int, size: int, batch: int, generator: torch.Generator, skip: int = 0):
+        self.n_context, self.batch, self.skip = n_context, batch, skip
         self.steps = deque(maxlen=n_context + size)  # (seconds, latent, forcings), oldest first
         self.n_appended = 0
         self._rng = generator
@@ -72,7 +72,7 @@ class ReplayBuffer:
     def sample(self) -> list[Window]:
         """Up to ``batch`` stored windows, at random, without replacement."""
         n_dropped = self.n_appended - len(self.steps)
-        first = max(self.n_context, self.warmup + self.n_context - n_dropped)
+        first = max(self.n_context, self.skip + self.n_context - n_dropped)
         n_windows = len(self.steps) - first
         n = min(self.batch, n_windows)
         if n <= 0:

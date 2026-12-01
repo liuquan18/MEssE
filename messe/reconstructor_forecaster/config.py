@@ -95,13 +95,15 @@ class ForecasterConfig:
     token_overlap_space: bool
     attention: str
     lr: float
+    lr_warmup_seconds: float  # linear ramp from the first update
     replay_seconds: float
-    replay_warmup_seconds: float
+    replay_skip_seconds: float
     replay_batch: int
     memory_seconds: float  # 0 = no key/value memory
-    memory_warmup_seconds: float
+    memory_skip_seconds: float
     memory_topk: int
     memory_gate_lr: float
+    memory_gate_lr_warmup_seconds: float  # linear ramp from the first update that reads the memory
 
     def __post_init__(self):
         if self.attention not in ATTENTION_SCOPES:

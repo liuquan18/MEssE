@@ -181,7 +181,8 @@ class Forecaster(nn.Module):
     the newest), whose output is the forecast. A token is one backbone cell and
     ``token_len_time`` slots (default: all). The gates start near zero, so the untrained
     forecast is persistence. ``memory`` (`KVMemory` keywords but the window) gives the last
-    block a key/value memory, which :meth:`remember` fills with the latest pass's live window."""
+    block a key/value memory, which only window 0 reads and :meth:`remember` fills with the
+    latest pass's live window."""
 
     def __init__(
         self,
@@ -222,7 +223,7 @@ class Forecaster(nn.Module):
 
     def forward(self, context: Levels, emb, times=None) -> Levels:
         """``times``: valid times of the context steps then the forecast, one row per window
-        (only the memory needs them)."""
+        (only the memory needs them, and only window 0's)."""
         x = [{z: torch.cat([c, c[:, :, -1:]], dim=2) for z, c in context.items()}]
         for i, block in enumerate(self.blocks):
             if self.memory is not None and i == len(self.blocks) - 1:
@@ -235,7 +236,7 @@ class Forecaster(nn.Module):
         """`FieldSpaceAttentionModule.forward` for its one group, with the memory in the attention."""
         block = module.blocks[0]
         x_base, q, k, v, _, shape = block.create_QKV(x[0], emb=emb, sample_configs=self.sample_configs)
-        out, self.memory_age = self.memory.attend(q, k, v, times, self.memory_gate, self.memory_log_scale)
+        out, self.memory_age = self.memory.attend(q, k, v, times[0], self.memory_gate, self.memory_log_scale)
         cells = self.memory.window.shape[0]
         self.live_kv = [t[:cells, :, 0].detach().transpose(0, 1) for t in (k, v)]  # own cells of window 0
         x_zooms = block.forward_mlp(x[0], x_base, out, shape, emb=emb, sample_configs=self.sample_configs)
@@ -312,9 +313,16 @@ class ReconstructorForecaster(nn.Module):
         return recon, self.forecast(batch.context, batch.forcings, batch.seconds)
 
 
+def linear_warmup(n_updates: int):
+    """`LambdaLR` factor of a linear ramp over ``n_updates`` updates: (n + 1) / n_updates at update n, then 1."""
+    return (lambda n: min(1.0, (n + 1) / n_updates)) if n_updates else (lambda n: 1.0)
+
+
 class OnlineReconstructorForecaster:
     """:class:`ReconstructorForecaster` trained by one :meth:`train_step` per sample step of
-    ``sample_seconds``. ``n_owned``: the patch's own tokens (default: all), before its ghosts."""
+    ``sample_seconds``. ``n_owned``: the patch's own tokens (default: all), before its ghosts.
+    Each param group's learning rate ramps up linearly: the reconstructor's and the forecaster's
+    from the first update, the memory gate's from the first update that reads the memory."""
 
     def __init__(self, mgrids, config: Config, sample_seconds: float, device: torch.device, n_owned: int | None = None):
         r, f = config.reconstructor, config.forecaster
@@ -325,9 +333,9 @@ class OnlineReconstructorForecaster:
         self.device, self.grad_clip = device, config.training.grad_clip
         self.n_owned = len(mgrids[0]["coords"]) if n_owned is None else n_owned
         memory = None
-        if steps(f.memory_seconds):  # long enough for the oldest replayable window
-            size = f.n_context + steps(f.replay_seconds) + steps(f.memory_seconds)
-            memory = {"size": size, "span": f.memory_seconds, "topk": f.memory_topk, "warmup": steps(f.memory_warmup_seconds)}
+        if steps(f.memory_seconds):  # the whole span before the live window's context
+            size = f.n_context + steps(f.memory_seconds)
+            memory = {"size": size, "span": f.memory_seconds, "topk": f.memory_topk, "skip": steps(f.memory_skip_seconds)}
         # FieldSpaceNN makes device-less tensors in GridLayer and in forward passes.
         mgrids = [{k: v.to(device) if torch.is_tensor(v) else v for k, v in grid.items()} for grid in mgrids]
         with torch.device(device):
@@ -341,16 +349,18 @@ class OnlineReconstructorForecaster:
             {"params": self.model.reconstructor.parameters(), "lr": r.lr},
             {"params": [p for name, p in forecaster.named_parameters() if name not in memory_params], "lr": f.lr},
         ]
+        ramps = [linear_warmup(steps(r.lr_warmup_seconds)), linear_warmup(steps(f.lr_warmup_seconds))]
+        self.n_memory_updates = 0  # updates whose live window read the memory
         if memory_params:  # at the forecaster's rate a gate would move only ~lr per update
             groups.append({"params": [getattr(forecaster, name) for name in memory_params], "lr": f.memory_gate_lr})
+            gate_ramp = linear_warmup(steps(f.memory_gate_lr_warmup_seconds))
+            ramps.append(lambda n: gate_ramp(self.n_memory_updates))
         self.optimizer = torch.optim.Adam(groups)
-        warmup = steps(r.lr_warmup_seconds)
-        recon_ramp = (lambda n: min(1.0, (n + 1) / warmup)) if warmup else (lambda n: 1.0)
-        self.scheduler = LambdaLR(self.optimizer, [recon_ramp] + [lambda n: 1.0] * (len(groups) - 1))
+        self.scheduler = LambdaLR(self.optimizer, ramps)
         self.level_loss = MGMultiLoss({str(z): {"MSE_loss": 1.0} for z in self.model.zooms})
         generator = torch.Generator().manual_seed(dist.get_rank() if dist.is_initialized() else 0)
         self.replay_buffer = ReplayBuffer(
-            f.n_context, steps(f.replay_seconds), f.replay_batch, generator, warmup=steps(f.replay_warmup_seconds)
+            f.n_context, steps(f.replay_seconds), f.replay_batch, generator, skip=steps(f.replay_skip_seconds)
         )
 
     def state_dict(self) -> dict:
@@ -408,6 +418,9 @@ class OnlineReconstructorForecaster:
         if all(torch.isfinite(norm) for norm in norms):  # gradients are averaged, so every rank agrees
             self.optimizer.step()
             self.model.frozen.update_parameters(self.model.reconstructor)
+        forecaster = self.model.forecaster
+        if forecaster.memory_age is not None:  # the live window read the memory
+            self.n_memory_updates += 1
         self.scheduler.step()
 
         persistence = {z: batch.target[z] - batch.context[z][:, :, -1:] for z in batch.target}
@@ -417,7 +430,6 @@ class OnlineReconstructorForecaster:
             "latent_mse": latent_parts,
             "latent_persist": self._mean_square(persistence),
         }
-        forecaster = self.model.forecaster
         if forecaster.memory is not None:
             forecaster.remember(context_seconds[-1])
             age = forecaster.memory_age
