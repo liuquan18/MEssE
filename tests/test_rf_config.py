@@ -123,11 +123,16 @@ def test_memory_config_differs_from_local_t3_by_the_context_and_the_memory():
     local_t3, memory = load_config(LOCAL_T3_CONFIG), load_config(MEMORY_CONFIG)
     f = memory.forecaster
     assert (f.n_context, f.token_len_time, f.attention) == (2, 3, "local")
-    assert (f.memory_seconds, f.memory_warmup_seconds, f.memory_topk, f.memory_gate_lr) == (86400, 172800, 32, 1e-2)
-    off = replace(f, n_context=11, memory_seconds=0, memory_warmup_seconds=0)
+    assert (f.memory_seconds, f.memory_skip_seconds, f.memory_topk, f.memory_gate_lr) == (86400, 172800, 32, 1e-2)
+    assert (f.lr_warmup_seconds, f.memory_gate_lr_warmup_seconds) == (180000, 86400)
+    off = replace(
+        f, n_context=11, lr_warmup_seconds=0, memory_seconds=0, memory_skip_seconds=0, memory_gate_lr_warmup_seconds=0
+    )
     assert replace(memory, forecaster=off) == local_t3
+    # The other configs run as before the forecaster's and the gates' warm-ups existed.
     for path in (REPO_CONFIG, LON_LAT_CONFIG, NEIGHBOURS_CONFIG, LOCAL_CONFIG, LOCAL_POS_CONFIG, LOCAL_T3_CONFIG):
-        assert load_config(path).forecaster.memory_seconds == 0
+        other = load_config(path).forecaster
+        assert (other.memory_seconds, other.lr_warmup_seconds, other.memory_gate_lr_warmup_seconds) == (0, 0, 0)
 
 
 def test_lon_lat_config_differs_from_the_default_only_by_the_position():

@@ -35,7 +35,7 @@ from messe.reconstructor_forecaster.model import (
     OnlineReconstructorForecaster,
     autoencoder_configs,
 )
-from messe.reconstructor_forecaster.latent_replay import Window
+from messe.reconstructor_forecaster.latent_replay import Window, append_slot, stack_windows
 
 LEVELS, LATENT_LEVEL, N_CONTEXT, NLEV = [0, 2, 3, 4], 2, 3, 1
 N_FORCINGS = 2
@@ -57,8 +57,9 @@ SMALL = Config(
     ),
     forecaster=ForecasterConfig(
         n_blocks=1, n_context=N_CONTEXT, token_len_time=N_CONTEXT + 1, token_overlap_space=False, attention="global",
-        lr=2e-4, replay_seconds=0.0, replay_warmup_seconds=0.0, replay_batch=10, memory_seconds=0.0,
-        memory_warmup_seconds=0.0, memory_topk=32, memory_gate_lr=1e-2,
+        lr=2e-4, lr_warmup_seconds=0.0, replay_seconds=0.0, replay_skip_seconds=0.0, replay_batch=10,
+        memory_seconds=0.0, memory_skip_seconds=0.0, memory_topk=32, memory_gate_lr=1e-2,
+        memory_gate_lr_warmup_seconds=0.0,
     ),
 )
 
@@ -359,12 +360,17 @@ def test_inner_channels_widen_the_intermediate_level_only():
     assert all(out[z].shape == levels[z].shape for z in levels)
 
 
-def test_only_the_reconstructors_learning_rate_ramps_up_over_the_warmup():
-    trainer = _trainer(reconstructor={"lr": 1e-3, "lr_warmup_seconds": 4 * DT}, forecaster={"lr": 5e-4})
+@pytest.mark.parametrize("forecaster_warmup", [0, 2])
+def test_each_models_learning_rate_ramps_up_over_its_own_warmup(forecaster_warmup):
+    trainer = _trainer(
+        reconstructor={"lr": 1e-3, "lr_warmup_seconds": 4 * DT},
+        forecaster={"lr": 5e-4, "lr_warmup_seconds": forecaster_warmup * DT},
+    )
     seen = []
     trainer.optimizer.register_step_pre_hook(lambda optimizer, *_: seen.append([g["lr"] for g in optimizer.param_groups]))
     _train(trainer, N_CONTEXT + 6)
-    expected = [lr for f in (0.25, 0.5, 0.75, 1.0, 1.0, 1.0) for lr in (1e-3 * f, 5e-4)]
+    forecaster = (0.5, 1.0, 1.0, 1.0, 1.0, 1.0) if forecaster_warmup else (1.0,) * 6
+    expected = [lr for f_r, f_f in zip((0.25, 0.5, 0.75, 1.0, 1.0, 1.0), forecaster) for lr in (1e-3 * f_r, 5e-4 * f_f)]
     assert sum(seen, []) == pytest.approx(expected)
 
 
@@ -511,13 +517,13 @@ def test_memory_needs_local_attention_one_time_token_and_a_topk(change):
 
 
 def test_model_times_become_sample_steps():
-    """The replay span and warm-up and the memory span and warm-up are given in seconds; the memory
-    keeps n_context + replay + span steps, enough for the oldest replayable window."""
-    times = {"replay_seconds": 10 * DT + 1, "replay_warmup_seconds": 2 * DT, "memory_warmup_seconds": 3 * DT}
+    """The replay span and skip and the memory span and skip are given in seconds; the memory keeps
+    n_context + span steps, the live window's whole span."""
+    times = {"replay_seconds": 10 * DT + 1, "replay_skip_seconds": 2 * DT, "memory_skip_seconds": 3 * DT}
     trainer = _neighbour_trainer(forecaster={**MEMORY, **times})
     buffer, memory = trainer.replay_buffer, trainer.model.forecaster.memory
-    assert (buffer.steps.maxlen, buffer.warmup) == (N_CONTEXT + 10, 2)
-    assert (memory.size, memory.span, memory.warmup) == (N_CONTEXT + 10 + 20, 20 * DT, 3)
+    assert (buffer.steps.maxlen, buffer.skip) == (N_CONTEXT + 10, 2)
+    assert (memory.size, memory.span, memory.skip) == (N_CONTEXT + 20, 20 * DT, 3)
     assert _neighbour_trainer(forecaster={**MEMORY, "memory_seconds": DT / 2}).model.forecaster.memory is None
 
 
@@ -598,19 +604,44 @@ def test_untrained_forecast_with_memory_is_persistence():
     assert increment.abs().max() < 1e-4
 
 
-def test_oldest_replayable_window_sees_its_whole_memory_span():
-    """A ring of n_context + replay + span steps (the config's size) still holds the span before the
-    context of the oldest window the replay buffer can draw."""
-    replay, span = 4, 3
+def test_only_the_live_window_reads_its_whole_memory_span():
+    """The ring of n_context + span steps holds the whole span before the live window's context, and
+    replayed windows (rows >= 1 of the batch) get the local attention alone: emptying the memory changes
+    only row 0 of the forecast."""
+    span = 3
     trainer = _neighbour_trainer(
-        forecaster={**MEMORY, "memory_seconds": span * DT, "replay_seconds": replay * DT, "replay_batch": 2}
+        forecaster={**MEMORY, "memory_seconds": span * DT, "replay_seconds": 4 * DT, "replay_batch": 2}
     )
-    _train_patch(trainer, 2 * N_CONTEXT + replay + span + 2)
-    buffer = trainer.replay_buffer
-    oldest = buffer.window(buffer.n_context)
-    memory = trainer.model.forecaster.memory
-    stamps = memory.seconds[memory.visible(oldest.seconds[0])]
-    assert sorted(stamps.tolist()) == [oldest.seconds[0] - j * DT for j in range(span, 0, -1)]
+    _train_patch(trainer, 2 * N_CONTEXT + span + 4)
+    buffer, model, memory = trainer.replay_buffer, trainer.model, trainer.model.forecaster.memory
+    context, forcings, seconds = buffer.context()
+    stamps = memory.seconds[memory.visible(seconds[0])]
+    assert sorted(stamps.tolist()) == [seconds[0] - j * DT for j in range(span, 0, -1)]
+    live = Window(context, buffer.latest[1], append_slot(forcings, buffer.latest[2]), [*seconds, seconds[-1] + DT])
+    batch = stack_windows([live, *buffer.sample()])
+    with torch.no_grad():
+        read = model.forecast(batch.context, batch.forcings, batch.seconds)
+        memory.seconds.fill_(float("nan"))  # nothing visible
+        local = model.forecast(batch.context, batch.forcings, batch.seconds)
+    assert all(torch.equal(read[z][1:], local[z][1:]) for z in read)
+    assert not all(torch.equal(read[z][:1], local[z][:1]) for z in read)
+
+
+def test_memory_gate_learning_rate_ramps_up_from_the_first_update_that_reads_the_memory():
+    trainer = _neighbour_trainer(
+        forecaster={**MEMORY, "lr": 5e-4, "lr_warmup_seconds": 2 * DT, "memory_gate_lr_warmup_seconds": 4 * DT}
+    )
+    forecaster, seen = trainer.model.forecaster, []
+    trainer.optimizer.register_step_pre_hook(
+        lambda optimizer, *_: seen.append(([g["lr"] for g in optimizer.param_groups], forecaster.memory_age is not None))
+    )
+    _train_patch(trainer, 2 * N_CONTEXT + 5)
+    reads = [read for _, read in seen]
+    first = N_CONTEXT  # the update of step 2 * N_CONTEXT, the first whose window sees an entry
+    assert reads == [False] * first + [True] * (len(seen) - first)
+    assert [lrs[1] for lrs, _ in seen] == pytest.approx([2.5e-4] + [5e-4] * (len(seen) - 1))
+    assert [lrs[2] for lrs, _ in seen] == pytest.approx([1e-2 * f for f in [0.25] * (first + 1) + [0.5, 0.75, 1.0, 1.0]])
+    assert trainer.n_memory_updates == len(seen) - first
 
 
 def test_memory_gate_and_scale_have_their_own_learning_rate_and_are_checkpointed():

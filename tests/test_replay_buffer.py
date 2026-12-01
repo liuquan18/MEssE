@@ -36,17 +36,17 @@ def test_replay_buffer_stores_each_step_once_and_draws_windows_without_replaceme
     assert [int(w.target[0].item()) for w in small.sample()] == [2]
 
 
-def test_replay_buffer_never_draws_windows_touching_the_warmup_steps():
-    """With warmup=3, steps 0-2 never appear in a drawn window, also after
+def test_replay_buffer_never_draws_windows_touching_the_skipped_steps():
+    """With skip=3, steps 0-2 never appear in a drawn window, also after
     the deque has pushed old steps out."""
-    buffer = ReplayBuffer(n_context=2, size=6, batch=10, generator=torch.Generator().manual_seed(0), warmup=3)
+    buffer = ReplayBuffer(n_context=2, size=6, batch=10, generator=torch.Generator().manual_seed(0), skip=3)
 
     def drawn_targets():
         return sorted(int(w.target[0].item()) for w in buffer.sample())
 
     for k in range(5):
         buffer.append(T0 + k * DT, *_step(k))
-    assert drawn_targets() == []  # every stored window still has warm-up steps in its context
+    assert drawn_targets() == []  # every stored window still has skipped steps in its context
     buffer.append(T0 + 5 * DT, *_step(5))
     assert drawn_targets() == [5]  # context 3, 4
     for k in range(6, 12):

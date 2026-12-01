@@ -100,11 +100,14 @@ class Plugin:
         comin.print_info(
             f"latent replay: keeps the last {n_replay} windows = {n_replay * s:.0f} s "
             f"({n_replay + f.n_context} latents, each stored once), draws {f.replay_batch} per update; "
-            f"windows from the first {f.replay_warmup_seconds:.0f} s after the dry run are never replayed"
+            f"windows from the first {f.replay_skip_seconds:.0f} s after the dry run are never replayed"
         )
         comin.print_info(
-            f"key/value memory (last forecaster block): reads the top {f.memory_topk} entries of each cell's "
-            f"13-cell window from the {n_memory} sample steps before its context, gate learning rate {f.memory_gate_lr:g}"
+            f"key/value memory (last forecaster block, live window and written forecast only): reads the top "
+            f"{f.memory_topk} entries of each cell's 13-cell window from the {n_memory} sample steps before its "
+            f"context; updates in the first {f.memory_skip_seconds:.0f} s after the dry run are not stored; gate "
+            f"learning rate {f.memory_gate_lr:g}, ramped over the first "
+            f"{self._steps(f.memory_gate_lr_warmup_seconds)} updates that read the memory"
             if model.forecaster.memory is not None
             else "key/value memory: off"
         )
