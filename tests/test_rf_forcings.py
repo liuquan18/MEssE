@@ -91,15 +91,16 @@ def test_static_forcings_are_the_columns_of_each_static_on_the_patch():
         owned = np.flatnonzero(rank_of_icon_cell == r)
         halo = rng.choice(np.flatnonzero(rank_of_icon_cell != r), 10, replace=False)
         cells, local = _comin_cells(owned, halo, n_fine, nproma, rng)
-        surface_height = comin_array(orography[local, None], nproma, cells.decomp_domain.shape[1])[:, 0, :, 0, 0]
-        ranks.append((cells, surface_height))
+        hhl = np.asarray(comin_array(orography[local, None], nproma, cells.decomp_domain.shape[1]))[..., 0, 0]
+        ranks.append((cells, hhl))  # (nproma, 1, nblks), as domain.cells.hhl[:, -1:]
 
     def rank_fn(comm):
-        (cells, surface_height), cpu = ranks[comm.Get_rank()], torch.device("cpu")
-        icon_cells = OwnedCells.of_domain(cells, cpu)
+        cells, hhl = ranks[comm.Get_rank()]
+        icon_cells = OwnedCells.of_domain(cells, torch.device("cpu"))
         tokenizer = IconTokenizer.build(comm, icon_cells, ml_grid, [4, 5, 6], ghost_rings=True)
-        every = static_forcings(list(STATIC_COLUMNS), tokenizer, icon_cells, surface_height)
-        return tokenizer, every, static_forcings([], tokenizer, icon_cells, surface_height)
+        surface_height = icon_cells.rows(hhl)
+        every = static_forcings(list(STATIC_COLUMNS), tokenizer, surface_height)
+        return tokenizer, every, static_forcings([], tokenizer, surface_height)
 
     for tokenizer, static, none in run_ranks(size, rank_fn):
         assert static.shape == (tokenizer.n_cells, sum(len(columns) for columns in STATIC_COLUMNS.values()))

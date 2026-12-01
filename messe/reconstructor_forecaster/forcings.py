@@ -6,7 +6,6 @@ import datetime
 import numpy as np
 import torch
 
-from messe.common_utils.icon_data import OwnedCells
 from messe.reconstructor_forecaster.icon_tokenizer import IconTokenizer
 
 
@@ -36,16 +35,14 @@ def cell_position(lon: torch.Tensor, lat: torch.Tensor) -> torch.Tensor:
     return torch.stack([torch.cos(lat) * torch.cos(lon), torch.cos(lat) * torch.sin(lon), torch.sin(lat)], dim=1)
 
 
-def static_forcings(
-    names: list[str], tokenizer: IconTokenizer, icon_cells: OwnedCells, surface_height
-) -> torch.Tensor:
+def static_forcings(names: list[str], tokenizer: IconTokenizer, surface_height: torch.Tensor) -> torch.Tensor:
     """Collective: (n_cells, columns) of the patch, the statics ``names`` in order (columns:
-    `config.STATIC_COLUMNS`). ``surface_height``: ComIn array, e.g. the lowest level of
-    ``domain.cells.hhl``."""
-    device = icon_cells.idx.device
+    `config.STATIC_COLUMNS`). ``surface_height``: (n_owned, 1) of the owned cells, the lowest
+    level of ``domain.cells.hhl``."""
+    device = surface_height.device
     lon, lat = tokenizer.mgrids[-1]["coords"].to(device).T
     build = {
-        "orography": lambda: tokenizer.gather(icon_cells.read(surface_height)),
+        "orography": lambda: tokenizer.gather(surface_height),
         "position": lambda: cell_position(lon, lat).float(),
         "orientation": lambda: tokenizer.per_cell(tokenizer.mgrids[0]["frame_direction"].to(device)),
     }

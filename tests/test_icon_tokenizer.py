@@ -59,11 +59,17 @@ def _comin_cells(owned, halo, n_global, nproma, rng):
     return cells, local
 
 
+class ComInVariable(np.ndarray):
+    """A ComIn 1.0 variable: its axes named by ``dim_semantics`` (2 nproma, 3 block, 5 level, 8 unused)."""
+
+    dim_semantics = (2, 5, 3, 8, 8)
+
+
 def comin_array(values, nproma, nblks):
-    """(n_local, nlev) values of ComIn's rows as ComIn's (nproma, nlev, nblks, 1, 1) array."""
+    """(n_local, nlev) values of ComIn's rows as a ComIn 1.0 3D variable, (nproma, nlev, nblks, 1, 1)."""
     rows = np.full((nproma * nblks, values.shape[1]), np.nan)
     rows[: len(values)] = values
-    return np.asfortranarray(rows.reshape(nblks, nproma, -1).transpose(1, 2, 0))[..., None, None]
+    return np.asfortranarray(rows.reshape(nblks, nproma, -1).transpose(1, 2, 0))[..., None, None].view(ComInVariable)
 
 
 def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
@@ -86,7 +92,7 @@ def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
         values = field[local].copy()
         values[np.isin(local, halo)] = np.nan  # halo rows must never be read
         nblks = cells.decomp_domain.shape[1]
-        ranks.append((cells, local, owned, comin_array(values, nproma, nblks), np.zeros((nproma, nlev, nblks))))
+        ranks.append((cells, local, owned, comin_array(values, nproma, nblks), comin_array(np.zeros_like(values), nproma, nblks)))
 
     def rank_fn(comm):
         cells, _, _, array, written = ranks[comm.Get_rank()]
@@ -101,7 +107,7 @@ def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
         assert cells.decomp_domain.shape[1] > 1  # several blocks
         assert len(tokenizer.mgrids[0]["coords"]) > tokenizer.n_owned_tokens  # ghost tokens
         assert np.array_equal(patch, field[tokenizer.icon_ids])  # owned tokens, then ghost tokens, ML order
-        rows = written.transpose(2, 0, 1).reshape(-1, nlev)[: len(local)]  # ComIn's rows
+        rows = np.asarray(written)[..., 0, 0].transpose(2, 0, 1).reshape(-1, nlev)[: len(local)]  # ComIn's rows
         is_owned = np.isin(local, owned)
         assert np.array_equal(rows[is_owned], field[local[is_owned]] * 10.0)
         assert not rows[~is_owned].any()  # nothing written to the halo

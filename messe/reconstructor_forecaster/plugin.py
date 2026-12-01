@@ -58,8 +58,8 @@ class Plugin:
         for line in self.tokenizer.summary():
             comin.print_info(line)
         self.lon, self.lat = self.tokenizer.mgrids[-1]["coords"].to(DEVICE).T
-        surface_height = np.asarray(cells.hhl)[:, -1]
-        self.static_forcing = static_forcings(config.forcings.statics, self.tokenizer, self.icon_cells, surface_height)
+        surface_height = self.icon_cells.rows(np.asarray(cells.hhl)[:, -1:])
+        self.static_forcing = static_forcings(config.forcings.statics, self.tokenizer, surface_height)
 
         self.start = parse_icon_datetime(comin.descrdata_get_simulation_interval().run_start).timestamp()
         stride, self.sample_seconds = sample_interval(config.run.sample_seconds, comin.descrdata_get_timesteplength(DOMAIN_ID))

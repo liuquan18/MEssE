@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 
 GPUS_PER_NODE = 4  # Levante's run wrapper gives node-local task i the GPU i % 4
+NPROMA, BLOCK, LEVEL = 2, 3, 5  # comin.COMIN_DIM_SEMANTICS_*
 
 
 def start_ddp(comm) -> None:
@@ -26,12 +27,14 @@ def start_ddp(comm) -> None:
     dist.init_process_group("nccl", rank=comm.Get_rank(), world_size=comm.Get_size())
 
 
-def _as_tensor(array) -> torch.Tensor:
-    """ComIn's (nproma, [nlev,] nblks, 1, ...) array as an (nproma, nlev, nblks) view."""
-    view = torch.as_tensor(array)
-    while view.dim() > 3 and view.shape[-1] == 1:
-        view = view[..., 0]
-    return view if view.dim() == 3 else view[:, None]
+def _as_tensor(variable) -> torch.Tensor:
+    """A ComIn variable as an (nproma, nlev, nblks) view. ComIn names its five axes in
+    ``dim_semantics``: a 2D field is (nproma, nblks, 1, 1, 1), a 3D one (nproma, nlev, nblks, 1, 1)."""
+    semantics = variable.dim_semantics
+    used = [semantics.index(axis) for axis in (NPROMA, LEVEL, BLOCK) if axis in semantics]
+    unused = [axis for axis in range(len(semantics)) if axis not in used]
+    view = torch.as_tensor(variable).permute(*used, *unused)[(slice(None),) * len(used) + (0,) * len(unused)]
+    return view.view(view.shape[0], -1, view.shape[-1])  # a view, never a copy: writes reach ICON
 
 
 @dataclass(frozen=True)
@@ -51,10 +54,16 @@ class OwnedCells:
         ids = np.asarray(cells.glb_index, dtype=np.int64)[rows] - 1
         return cls(torch.as_tensor(idx, device=device), torch.as_tensor(blk, device=device), ids)
 
-    def read(self, *arrays) -> torch.Tensor:
-        """(n_owned, levels of all ``arrays``) float32 values of ComIn arrays, side by side."""
-        columns = [_as_tensor(array).to(self.idx.device)[self.idx, :, self.blk].float() for array in arrays]
-        return torch.cat([torch.empty(len(self.ids), 0, device=self.idx.device), *columns], dim=1)
+    def read(self, *variables) -> torch.Tensor:
+        """(n_owned, levels of all ``variables``) float32 values of ComIn variables, side by side."""
+        return self.rows(*(_as_tensor(variable) for variable in variables))
+
+    def rows(self, *arrays) -> torch.Tensor:
+        """(n_owned, levels of all ``arrays``) float32 values of (nproma, nlev, nblks) arrays,
+        e.g. ``domain.cells.hhl``, side by side."""
+        device = self.idx.device
+        columns = [torch.as_tensor(array).to(device)[self.idx, :, self.blk].float() for array in arrays]
+        return torch.cat([torch.empty(len(self.ids), 0, device=device), *columns], dim=1)
 
     def write(self, variable, values: torch.Tensor) -> None:
         """(n_owned, nlev) ``values`` into a ComIn variable, in place."""
