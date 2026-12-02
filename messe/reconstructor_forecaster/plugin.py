@@ -105,7 +105,8 @@ class Plugin:
         comin.print_info(
             f"key/value memory (last forecaster block, live window and written forecast only): reads the top "
             f"{f.memory_topk} entries of each cell's 13-cell window from the {n_memory} sample steps before its "
-            f"context; updates in the first {f.memory_skip_seconds:.0f} s after the dry run are not stored; gate "
+            f"context, at first only from the last {self._steps(f.memory_initial_seconds)}, widened linearly over the "
+            f"first {self._steps(f.memory_span_warmup_seconds)} updates that read the memory; updates in the first {f.memory_skip_seconds:.0f} s after the dry run are not stored; gate "
             f"learning rate {f.memory_gate_lr:g}, ramped over the first "
             f"{self._steps(f.memory_gate_lr_warmup_seconds)} updates that read the memory"
             if model.forecaster.memory is not None

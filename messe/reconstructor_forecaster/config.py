@@ -104,10 +104,17 @@ class ForecasterConfig:
     memory_topk: int
     memory_gate_lr: float
     memory_gate_lr_warmup_seconds: float  # linear ramp from the first update that reads the memory
+    memory_initial_seconds: float  # span read by the first update that reads the memory
+    memory_span_warmup_seconds: float  # linear ramp of the span from there to memory_seconds
 
     def __post_init__(self):
         if self.attention not in ATTENTION_SCOPES:
             raise ValueError(f"attention must be one of {ATTENTION_SCOPES}, not {self.attention}")
+        initial, full = self.memory_initial_seconds, self.memory_seconds
+        if not (0 < initial <= full or initial == full == 0):
+            raise ValueError(f"memory_initial_seconds must be in (0, memory_seconds = {full:g}], not {initial:g}")
+        if initial < full and not self.memory_span_warmup_seconds:
+            raise ValueError("memory_span_warmup_seconds must be > 0 when memory_initial_seconds < memory_seconds")
 
 
 @dataclass(frozen=True)

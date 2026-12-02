@@ -322,7 +322,9 @@ class OnlineReconstructorForecaster:
     """:class:`ReconstructorForecaster` trained by one :meth:`train_step` per sample step of
     ``sample_seconds``. ``n_owned``: the patch's own tokens (default: all), before its ghosts.
     Each param group's learning rate ramps up linearly: the reconstructor's and the forecaster's
-    from the first update, the memory gate's from the first update that reads the memory."""
+    from the first update, the memory gate's from the first update that reads the memory. So
+    does the span the memory is read over, from ``memory_initial_seconds`` to ``memory_seconds``;
+    the ring always holds the whole ``memory_seconds``."""
 
     def __init__(self, mgrids, config: Config, sample_seconds: float, device: torch.device, n_owned: int | None = None):
         r, f = config.reconstructor, config.forecaster
@@ -335,7 +337,9 @@ class OnlineReconstructorForecaster:
         memory = None
         if steps(f.memory_seconds):  # the whole span before the live window's context
             size = f.n_context + steps(f.memory_seconds)
-            memory = {"size": size, "span": f.memory_seconds, "topk": f.memory_topk, "skip": steps(f.memory_skip_seconds)}
+            memory = {
+                "size": size, "span": f.memory_initial_seconds, "topk": f.memory_topk, "skip": steps(f.memory_skip_seconds)
+            }
         # FieldSpaceNN makes device-less tensors in GridLayer and in forward passes.
         mgrids = [{k: v.to(device) if torch.is_tensor(v) else v for k, v in grid.items()} for grid in mgrids]
         with torch.device(device):
@@ -355,6 +359,10 @@ class OnlineReconstructorForecaster:
             groups.append({"params": [getattr(forecaster, name) for name in memory_params], "lr": f.memory_gate_lr})
             gate_ramp = linear_warmup(steps(f.memory_gate_lr_warmup_seconds))
             ramps.append(lambda n: gate_ramp(self.n_memory_updates))
+            span_ramp = linear_warmup(steps(f.memory_span_warmup_seconds))
+            initial, full = f.memory_initial_seconds, f.memory_seconds
+            # span_ramp(n - 1) is n / n_updates: the first update that reads the memory reads the initial span
+            self._memory_span = lambda: initial + (full - initial) * span_ramp(self.n_memory_updates - 1)
         self.optimizer = torch.optim.Adam(groups)
         self.scheduler = LambdaLR(self.optimizer, ramps)
         self.level_loss = MGMultiLoss({str(z): {"MSE_loss": 1.0} for z in self.model.zooms})
@@ -408,6 +416,9 @@ class OnlineReconstructorForecaster:
         context, context_forcings, context_seconds = self.replay_buffer.context()
         live = Window(context, latent, append_slot(context_forcings, forcings), [*context_seconds, seconds])
         batch = stack_windows([live, *self.replay_buffer.sample()])
+        forecaster = self.model.forecaster
+        if forecaster.memory is not None:  # kept for the forecast of this sample step
+            forecaster.memory.span = self._memory_span()
 
         recon, forecast = self.ddp_model(levels, seconds, forcings, batch)
         loss_recon, recon_parts = self._loss(recon, levels)
@@ -418,7 +429,6 @@ class OnlineReconstructorForecaster:
         if all(torch.isfinite(norm) for norm in norms):  # gradients are averaged, so every rank agrees
             self.optimizer.step()
             self.model.frozen.update_parameters(self.model.reconstructor)
-        forecaster = self.model.forecaster
         if forecaster.memory_age is not None:  # the live window read the memory
             self.n_memory_updates += 1
         self.scheduler.step()
@@ -437,6 +447,7 @@ class OnlineReconstructorForecaster:
                 "gate": float(torch.sigmoid(forecaster.memory_gate).mean()),
                 "scale": float(forecaster.memory_log_scale.exp().mean()),
                 "age_h": 0.0 if age is None else float(age[:, : self.n_owned].mean()),
+                "span_h": forecaster.memory.span / 3600.0,
             }
         return stats
 

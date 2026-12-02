@@ -59,7 +59,7 @@ SMALL = Config(
         n_blocks=1, n_context=N_CONTEXT, token_len_time=N_CONTEXT + 1, token_overlap_space=False, attention="global",
         lr=2e-4, lr_warmup_seconds=0.0, replay_seconds=0.0, replay_skip_seconds=0.0, replay_batch=10,
         memory_seconds=0.0, memory_skip_seconds=0.0, memory_topk=32, memory_gate_lr=1e-2,
-        memory_gate_lr_warmup_seconds=0.0,
+        memory_gate_lr_warmup_seconds=0.0, memory_initial_seconds=0.0, memory_span_warmup_seconds=0.0,
     ),
 )
 
@@ -507,7 +507,9 @@ def test_training_with_ghost_cells_and_replay_runs_end_to_end():
 
 # --- key/value memory (local forecaster, one time token) ----------------------------------------
 
-MEMORY = {**LOCAL, "token_len_time": N_CONTEXT + 1, "memory_seconds": 20 * DT, "memory_topk": 4}
+MEMORY = {
+    **LOCAL, "token_len_time": N_CONTEXT + 1, "memory_seconds": 20 * DT, "memory_initial_seconds": 20 * DT, "memory_topk": 4
+}
 
 
 @pytest.mark.parametrize("change", [{"attention": "global"}, {"token_len_time": 2}, {"memory_topk": 0}])
@@ -524,7 +526,8 @@ def test_model_times_become_sample_steps():
     buffer, memory = trainer.replay_buffer, trainer.model.forecaster.memory
     assert (buffer.steps.maxlen, buffer.skip) == (N_CONTEXT + 10, 2)
     assert (memory.size, memory.span, memory.skip) == (N_CONTEXT + 20, 20 * DT, 3)
-    assert _neighbour_trainer(forecaster={**MEMORY, "memory_seconds": DT / 2}).model.forecaster.memory is None
+    half = {"memory_seconds": DT / 2, "memory_initial_seconds": DT / 2}
+    assert _neighbour_trainer(forecaster={**MEMORY, **half}).model.forecaster.memory is None
 
 
 def test_memory_is_in_the_last_block_and_stores_each_cells_own_key():
@@ -610,7 +613,10 @@ def test_only_the_live_window_reads_its_whole_memory_span():
     only row 0 of the forecast."""
     span = 3
     trainer = _neighbour_trainer(
-        forecaster={**MEMORY, "memory_seconds": span * DT, "replay_seconds": 4 * DT, "replay_batch": 2}
+        forecaster={
+            **MEMORY, "memory_seconds": span * DT, "memory_initial_seconds": span * DT, "replay_seconds": 4 * DT,
+            "replay_batch": 2,
+        }
     )
     _train_patch(trainer, 2 * N_CONTEXT + span + 4)
     buffer, model, memory = trainer.replay_buffer, trainer.model, trainer.model.forecaster.memory
@@ -642,6 +648,32 @@ def test_memory_gate_learning_rate_ramps_up_from_the_first_update_that_reads_the
     assert [lrs[1] for lrs, _ in seen] == pytest.approx([2.5e-4] + [5e-4] * (len(seen) - 1))
     assert [lrs[2] for lrs, _ in seen] == pytest.approx([1e-2 * f for f in [0.25] * (first + 1) + [0.5, 0.75, 1.0, 1.0]])
     assert trainer.n_memory_updates == len(seen) - first
+
+
+def test_memory_span_widens_linearly_from_the_first_update_that_reads_the_memory():
+    """Span 2 steps at first, then +1 step per update that reads the memory, up to 6. Each live window
+    reads the stored entries within the span, all of them while fewer are stored; the ring holds the
+    whole final span."""
+    span = {"memory_seconds": 6 * DT, "memory_initial_seconds": 2 * DT, "memory_span_warmup_seconds": 4 * DT}
+    trainer = _neighbour_trainer(forecaster={**MEMORY, **span})
+    buffer, forecaster, memory = trainer.replay_buffer, trainer.model.forecaster, trainer.model.forecaster.memory
+    assert (memory.size, memory.span) == (N_CONTEXT + 6, 2 * DT)
+    seen = []
+
+    def record(*_):
+        first = buffer.context()[2][0]
+        stored = 0 if memory.seconds is None else int((memory.seconds < first).sum())
+        read = 0 if memory.seconds is None else int(memory.visible(first).sum())
+        seen.append((memory.span / DT, forecaster.memory_age is not None, stored, read))
+
+    trainer.optimizer.register_step_pre_hook(record)
+    stats = _train_patch(trainer, 2 * N_CONTEXT + 8)
+    first = N_CONTEXT  # the first update that reads the memory, as with a fixed span
+    assert [read for _, read, _, _ in seen] == [False] * first + [True] * (len(seen) - first)
+    assert [s for s, _, _, _ in seen] == [2] * (first + 1) + [3, 4, 5, 6, 6, 6, 6]
+    assert all(n_read == min(s, n_stored) for s, _, n_stored, n_read in seen)
+    assert seen[-1][2:] == (7, 6)  # more is stored than the full span, which bounds the read
+    assert stats["memory"]["span_h"] == 6 * DT / 3600
 
 
 def test_memory_gate_and_scale_have_their_own_learning_rate_and_are_checkpointed():

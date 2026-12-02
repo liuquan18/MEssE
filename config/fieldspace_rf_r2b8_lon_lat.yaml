@@ -58,3 +58,5 @@ forecaster:
   memory_topk: 32                # entries read per cell and head
   memory_gate_lr: 1.0e-2         # learning rate of the memory gates and score scales
   memory_gate_lr_warmup_seconds: 0  # linear ramp from the first update that reads the memory; 0 = none
+  memory_initial_seconds: 0      # span read by the first update that reads the memory; = memory_seconds: no ramp
+  memory_span_warmup_seconds: 0  # linear ramp of the span to memory_seconds over the updates that read the memory
