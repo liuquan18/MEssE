@@ -6,7 +6,7 @@ one update and the forecast for the next sample step, which goes to ``var_predic
 
 At every ICON checkpoint the state goes to MESSE_STATE_DIR, stamped with the model time: the shared
 part (weights, optimizer, ...) from rank 0, kept for good, and each rank's own part (normalizer,
-replay buffer, key/value memory, forecast in flight), kept for the newest two stamps. A run that ICON
+replay chunks, key/value memory, forecast in flight), kept for the newest two stamps. A run that ICON
 restarts goes on from the state of its restart time, so it continues as if never stopped.
 """
 
@@ -127,10 +127,14 @@ class Plugin:
         model = self.trainer.model
         comin.print_info(f"sampling every {stride} ICON steps = {s} s")
         comin.print_info(f"dry run: {n_dry} sample steps = {n_dry * stride} ICON steps = {n_dry * s:.0f} s")
+        length = f.n_context + 1
         comin.print_info(
-            f"latent replay: keeps the last {n_replay} windows = {n_replay * s:.0f} s "
-            f"({n_replay + f.n_context} latents, each stored once), draws {f.replay_batch} per update; "
-            f"windows from the first {f.replay_skip_seconds:.0f} s after the dry run are never replayed"
+            f"latent replay: keeps {n_replay // length} chunks of {length} sample steps (one window each), as many "
+            f"latents as {n_replay * s:.0f} s; their targets lie in the last {n_replay * s:.0f} s, a span that grows "
+            f"linearly to {self._steps(f.replay_span_seconds) * s:.0f} s over {self._steps(f.replay_span_warmup_seconds)} "
+            f"sample steps from {self._steps(f.replay_span_start_seconds)} sample steps after the dry run, with the "
+            f"chunks spread evenly over it; draws {f.replay_batch} per update; chunks touching the first "
+            f"{f.replay_skip_seconds:.0f} s after the dry run are never stored"
         )
         comin.print_info(
             f"key/value memory (last forecaster block, live window and written forecast only): reads the top "
@@ -274,8 +278,9 @@ class Plugin:
             return f"{key}[" + " ".join(f"{self._level_name(z)}={v:.4g}" for z, v in means[key].items()) + "]"
 
         losses = " ".join(per_level(key) for key in ("recon", "state_ms", "latent_mse", "latent_persist"))
-        if "memory" in means:
-            losses += " memory[" + " ".join(f"{key}={value:.4g}" for key, value in means["memory"].items()) + "]"
+        for group in ("replay", "memory"):
+            if group in means:
+                losses += f" {group}[" + " ".join(f"{key}={value:.4g}" for key, value in means[group].items()) + "]"
         comin.print_info(
             f"step={self.step} fc_rmse={means['fc_rmse']:.4f} fc_rmse_global={means['fc_rmse_global']:.4f} "
             f"persist_rmse_global={means['persist_rmse_global']:.4f} {losses} "

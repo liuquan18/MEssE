@@ -58,6 +58,7 @@ SMALL = Config(
     forecaster=ForecasterConfig(
         n_blocks=1, n_context=N_CONTEXT, token_len_time=N_CONTEXT + 1, token_overlap_space=False, attention="global",
         lr=2e-4, lr_warmup_seconds=0.0, replay_seconds=0.0, replay_skip_seconds=0.0, replay_batch=10,
+        replay_span_seconds=0.0, replay_span_start_seconds=0.0, replay_span_warmup_seconds=0.0,
         memory_seconds=0.0, memory_skip_seconds=0.0, memory_topk=32, memory_gate_lr=1e-2,
         memory_gate_lr_warmup_seconds=0.0, memory_initial_seconds=0.0, memory_span_warmup_seconds=0.0,
     ),
@@ -66,7 +67,9 @@ SMALL = Config(
 
 def small_config(n_forcings=N_FORCINGS, **sections) -> Config:
     """SMALL with its first ``n_forcings`` forcings and the keys of ``sections`` changed, e.g.
-    ``forecaster={"lr": 0.0}``."""
+    ``forecaster={"lr": 0.0}``. A replay without a span of its own keeps its span."""
+    if "replay_seconds" in sections.get("forecaster", {}):
+        sections["forecaster"] = {"replay_span_seconds": sections["forecaster"]["replay_seconds"], **sections["forecaster"]}
     forcings = ForcingsConfig(icon_fields=["a", "b"][:n_forcings], insolation=False, statics=[], reconstructor=["a"][:n_forcings])
     changed = {name: replace(getattr(SMALL, name), **keys) for name, keys in sections.items()}
     return replace(SMALL, forcings=forcings, **changed)
@@ -257,28 +260,29 @@ def test_batched_forecast_matches_the_single_window_forecast():
 
 def test_replay_starts_with_the_second_update():
     """The first update has an empty buffer, so it equals training without
-    replay; every update stores its window."""
+    replay; its window is the first chunk, stored afterwards."""
     off, on = _trainer(), _trainer(forecaster={"replay_seconds": 4 * DT, "replay_batch": 2})
     for k in range(N_CONTEXT + 2):
         s_off = off.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT)
         s_on = on.train_step(_levels(_field(k)), _means(_forcings(k)), T0 + k * DT)
         if k == N_CONTEXT:
-            assert s_on == s_off
-    assert s_on != s_off
-    assert len(on.replay_buffer.steps) == N_CONTEXT + 2 and len(off.replay_buffer.steps) == N_CONTEXT
+            assert s_on.pop("replay")["chunks"] == 0 and s_on == s_off
+    assert s_on["latent_mse"] != s_off["latent_mse"]  # the second update draws chunk 0
+    assert list(on.replay_buffer.chunks) == [0] and not off.replay_buffer.chunks
+    assert len(on.replay_buffer.live) == len(off.replay_buffer.live) == N_CONTEXT
 
 
 def test_forecaster_batch_is_the_new_window_plus_the_drawn_ones():
-    """With a draw as large as the buffer, the batch of the 3rd update is
-    exactly the 3 windows in the replay buffer afterwards, so its persistence reference is
-    their mean."""
-    trainer = _trainer(forecaster={"replay_seconds": 10 * DT, "replay_batch": 10})
-    stats = _train(trainer, N_CONTEXT + 3)
-    buffer = trainer.replay_buffer
-    windows = [buffer.window(end) for end in range(N_CONTEXT, len(buffer.steps))]
-    assert len(windows) == 3
+    """With a draw as large as the buffer, the batch of the update whose live window is the 4th chunk is
+    exactly the 4 chunks in the replay buffer afterwards, so its persistence reference is their mean."""
+    length = N_CONTEXT + 1
+    trainer = _trainer(forecaster={"replay_seconds": 4 * length * DT, "replay_batch": 10})
+    stats = _train(trainer, 4 * length)
+    windows = list(trainer.replay_buffer.chunks.values())
+    assert list(trainer.replay_buffer.chunks) == [0, 1, 2, 3]
+    assert stats["replay"] == {"span_d": 4 * length * DT / 86400, "chunks": 3}  # the live window joins afterwards
     for z, value in stats["latent_persist"].items():
-        expected = sum(float((w.target[z] - w.context[z][:, :, -1:]).square().mean()) for w in windows) / 3
+        expected = sum(float((w.target[z] - w.context[z][:, :, -1:]).square().mean()) for w in windows) / 4
         assert value == pytest.approx(expected, rel=1e-5), z
 
 
@@ -287,8 +291,8 @@ def test_stored_window_holds_the_context_target_forcings_and_times():
     _train(trainer, N_CONTEXT)
     context, _, _ = trainer.replay_buffer.context()
     trainer.train_step(_levels(_field(N_CONTEXT)), _means(_forcings(N_CONTEXT)), T0 + N_CONTEXT * DT)
-    assert len(trainer.replay_buffer.steps) == N_CONTEXT + 1
-    window = trainer.replay_buffer.window(N_CONTEXT)
+    assert list(trainer.replay_buffer.chunks) == [0]
+    window = trainer.replay_buffer.chunks[0]
     assert window.seconds == [T0 + k * DT for k in range(N_CONTEXT + 1)]
     assert all(torch.equal(window.context[z], context[z]) for z in context)
     _, cached, _ = trainer.replay_buffer.latest  # c̄_t, added after the update
@@ -519,12 +523,15 @@ def test_memory_needs_local_attention_one_time_token_and_a_topk(change):
 
 
 def test_model_times_become_sample_steps():
-    """The replay span and skip and the memory span and skip are given in seconds; the memory keeps
-    n_context + span steps, the live window's whole span."""
-    times = {"replay_seconds": 10 * DT + 1, "replay_skip_seconds": 2 * DT, "memory_skip_seconds": 3 * DT}
+    """The replay size, skip and span schedule and the memory span and skip are given in seconds; the
+    memory keeps n_context + span steps, the live window's whole span."""
+    times = {
+        "replay_seconds": 10 * DT + 1, "replay_skip_seconds": 2 * DT, "replay_span_seconds": 30 * DT + 1,
+        "replay_span_start_seconds": 5 * DT, "replay_span_warmup_seconds": 20 * DT, "memory_skip_seconds": 3 * DT,
+    }
     trainer = _neighbour_trainer(forecaster={**MEMORY, **times})
     buffer, memory = trainer.replay_buffer, trainer.model.forecaster.memory
-    assert (buffer.steps.maxlen, buffer.skip) == (N_CONTEXT + 10, 2)
+    assert (buffer.size, buffer.skip, buffer.final_span, buffer.span_start, buffer.span_ramp) == (10, 2, 30, 5, 20)
     assert (memory.size, memory.span, memory.skip) == (N_CONTEXT + 20, 20 * DT, 3)
     half = {"memory_seconds": DT / 2, "memory_initial_seconds": DT / 2}
     assert _neighbour_trainer(forecaster={**MEMORY, **half}).model.forecaster.memory is None
@@ -695,9 +702,10 @@ def test_a_restarted_trainer_goes_on_exactly_as_the_uninterrupted_one(tmp_path):
     """What the plugin saves at an ICON checkpoint, the shared state and each rank's own stream state,
     through torch.save and a weights-only load into a new trainer: the following updates give the same
     losses, increments and weights as the trainer that was never stopped, bit for bit. The break falls
-    inside every ramp and after the memory and replay have started."""
+    inside every ramp, the replay span's included, and after the memory and replay have started."""
     forecaster = {
-        **MEMORY, "n_blocks": 2, "replay_seconds": 4 * DT, "replay_batch": 2, "replay_skip_seconds": DT,
+        **MEMORY, "n_blocks": 2, "replay_seconds": 8 * DT, "replay_batch": 2, "replay_skip_seconds": DT,
+        "replay_span_seconds": 12 * DT, "replay_span_start_seconds": 8 * DT, "replay_span_warmup_seconds": 8 * DT,
         "memory_seconds": 8 * DT, "memory_initial_seconds": 2 * DT, "memory_span_warmup_seconds": 6 * DT,
         "memory_skip_seconds": DT, "lr_warmup_seconds": 12 * DT, "memory_gate_lr_warmup_seconds": 6 * DT,
     }
@@ -708,6 +716,7 @@ def test_a_restarted_trainer_goes_on_exactly_as_the_uninterrupted_one(tmp_path):
     _train_patch_from(whole, 0, n_break)
     _train_patch_from(before, 0, n_break)
     assert 0 < before.n_memory_updates < 6 and before.model.forecaster.memory.n_offered > 1
+    assert list(before.replay_buffer.chunks) == [1]  # chunk 0 touches the skipped step
     path = tmp_path / "state.pt"
     torch.save({"shared": before.state_dict(), "own": before.stream_state_dict()}, path)
     state = torch.load(path, weights_only=True)
@@ -723,3 +732,4 @@ def test_a_restarted_trainer_goes_on_exactly_as_the_uninterrupted_one(tmp_path):
     weights = after.model.state_dict()
     assert all(torch.equal(v, weights[key]) for key, v in whole.model.state_dict().items())
     assert after.n_memory_updates == whole.n_memory_updates
+    assert list(after.replay_buffer.chunks) == list(whole.replay_buffer.chunks) == [1, 2]  # chunk 3 thinned out

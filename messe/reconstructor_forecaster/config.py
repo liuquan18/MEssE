@@ -96,9 +96,12 @@ class ForecasterConfig:
     attention: str
     lr: float
     lr_warmup_seconds: float  # linear ramp from the first update
-    replay_seconds: float
+    replay_seconds: float  # latents kept, as model time back to back; 0 = off
     replay_skip_seconds: float
     replay_batch: int
+    replay_span_seconds: float  # span the kept chunks are spread over in the end
+    replay_span_start_seconds: float  # after the dry run, the span starts to grow from replay_seconds
+    replay_span_warmup_seconds: float  # linear growth to replay_span_seconds
     memory_seconds: float  # 0 = no key/value memory
     memory_skip_seconds: float
     memory_topk: int
@@ -110,6 +113,8 @@ class ForecasterConfig:
     def __post_init__(self):
         if self.attention not in ATTENTION_SCOPES:
             raise ValueError(f"attention must be one of {ATTENTION_SCOPES}, not {self.attention}")
+        if self.replay_span_seconds < self.replay_seconds:
+            raise ValueError(f"replay_span_seconds must be >= replay_seconds = {self.replay_seconds:g}, not {self.replay_span_seconds:g}")
         initial, full = self.memory_initial_seconds, self.memory_seconds
         if not (0 < initial <= full or initial == full == 0):
             raise ValueError(f"memory_initial_seconds must be in (0, memory_seconds = {full:g}], not {initial:g}")

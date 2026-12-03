@@ -50,9 +50,12 @@ forecaster:
   attention: global              # global: all tokens of the patch; local: itself + its 12 neighbouring R2B4 cells
   lr: 2.0e-4
   lr_warmup_seconds: 0           # linear ramp from the first update; 0 = none
-  replay_seconds: 864000         # model time of windows kept: 10 days; 0 = off
-  replay_skip_seconds: 172800    # windows touching the first 2 days after the dry run are never drawn
-  replay_batch: 10               # windows drawn per update, on top of the live one
+  replay_seconds: 864000         # latents kept: chunks of n_context + 1 steps back to back over 10 days; 0 = off
+  replay_skip_seconds: 172800    # chunks touching the first 2 days after the dry run are never stored
+  replay_batch: 10               # chunks drawn per update, on top of the live window
+  replay_span_seconds: 864000    # span the chunks spread over in the end; = replay_seconds: never grows
+  replay_span_start_seconds: 0   # after the dry run, the span starts to grow
+  replay_span_warmup_seconds: 0  # linear growth of the span
   memory_seconds: 0              # key/value memory (last block) searched before each window's context; 0 = off
   memory_skip_seconds: 0         # updates in this first model time are not stored in the memory
   memory_topk: 32                # entries read per cell and head

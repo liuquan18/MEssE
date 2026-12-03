@@ -1,13 +1,17 @@
-"""Latent replay for the forecaster: the frozen latents of the last sample steps, from which
-training windows are assembled, against forgetting earlier weather on a correlated stream.
-Stored latents are not re-encoded; the buffer length bounds how stale they are."""
+"""Latent replay for the forecaster, against forgetting earlier weather on a correlated stream: stored
+windows of frozen latents, drawn at random into each update's batch. The unit stored, kept and drawn is a
+chunk of n_context + 1 consecutive sample steps, one whole window. Stored latents are not re-encoded; the
+span bounds how stale they are."""
 
+import math
 from collections import deque
 from typing import NamedTuple
 
 import torch
 
 from messe.reconstructor_forecaster.icon_tokenizer import Forcings, Levels
+
+GOLDEN = (math.sqrt(5) - 1) / 2
 
 
 class Window(NamedTuple):
@@ -34,66 +38,104 @@ def _moved(levels: dict, device) -> dict:
     return {z: t.to(device) for z, t in levels.items()}
 
 
-class ReplayBuffer:
-    """Frozen latents, forecaster forcings and valid times of the last ``n_context + size``
-    sample steps, each stored once. The newest ``n_context`` are the live context; every older
-    step is the target of a stored window. Windows touching the first ``skip`` steps, encoded
-    before the reconstructor had trained, are never drawn."""
+def _window_on(window, device) -> Window:
+    context, target, forcings, seconds = window
+    return Window(_moved(context, device), _moved(target, device), _moved(forcings, device), seconds)
 
-    def __init__(self, n_context: int, size: int, batch: int, generator: torch.Generator, skip: int = 0):
-        self.n_context, self.batch, self.skip = n_context, batch, skip
-        self.steps = deque(maxlen=n_context + size)  # (seconds, latent, forcings), oldest first
+
+class ReplayBuffer:
+    """The live context, the newest ``n_context`` sample steps, and the stored chunks. Chunk k holds the
+    window of sample steps k·L .. k·L + n_context (L = n_context + 1, steps counted from the first append):
+    context, then target. It is stored when its last step arrives, from the live context and that step.
+
+    Chunk k is kept while
+      - it starts after the first ``skip`` steps, encoded before the reconstructor had trained;
+      - its target is among the last ``span()`` steps: ``size`` until ``span_start`` appends, then growing
+        linearly to ``final_span`` over ``span_ramp`` appends;
+      - (k·golden) mod 1 < size / span.
+    So the buffer holds about size // L chunks, as many latents as ``size`` steps: back to back at first,
+    then ever further apart. The golden ratio's multiples mod 1 (a Weyl sequence) spread the kept chunks
+    evenly over the span at any fraction, and a smaller fraction keeps a subset of a larger one, so
+    thinning only ever drops chunks that are no longer wanted."""
+
+    def __init__(
+        self,
+        n_context: int,
+        size: int,
+        batch: int,
+        generator: torch.Generator,
+        skip: int = 0,
+        final_span: int | None = None,
+        span_start: int = 0,
+        span_ramp: int = 0,
+    ):
+        self.n_context, self.size, self.batch, self.skip = n_context, size, batch, skip
+        self.final_span = size if final_span is None else final_span
+        self.span_start, self.span_ramp = span_start, span_ramp
+        self.live = deque(maxlen=n_context)  # (seconds, latent, forcings), oldest first
+        self.chunks: dict[int, Window] = {}  # by chunk number, oldest first
         self.n_appended = 0
         self._rng = generator
 
     def state_dict(self) -> dict:
         """Everything to go on after a restart, on the CPU."""
         return {
-            "steps": [(seconds, _moved(latent, "cpu"), _moved(forcings, "cpu")) for seconds, latent, forcings in self.steps],
+            "live": [(seconds, _moved(latent, "cpu"), _moved(forcings, "cpu")) for seconds, latent, forcings in self.live],
+            "chunks": [(k, tuple(_window_on(chunk, "cpu"))) for k, chunk in self.chunks.items()],
             "n_appended": self.n_appended,
             "rng": self._rng.get_state(),
         }
 
     def load_state_dict(self, state: dict, device: torch.device) -> None:
-        self.steps.clear()
-        self.steps.extend((s, _moved(latent, device), _moved(f, device)) for s, latent, f in state["steps"])
+        self.live.clear()
+        self.live.extend((s, _moved(latent, device), _moved(f, device)) for s, latent, f in state["live"])
+        self.chunks = {k: _window_on(chunk, device) for k, chunk in state["chunks"]}
         self.n_appended = state["n_appended"]
         self._rng.set_state(state["rng"].cpu())
 
+    def span(self) -> int:
+        """Sample steps the chunks' targets lie in now."""
+        growth = min(1.0, max(0, self.n_appended - self.span_start) / max(1, self.span_ramp))
+        return round(self.size + (self.final_span - self.size) * growth)
+
     def append(self, seconds: float, latent: Levels, forcings: Forcings) -> None:
-        self.steps.append((seconds, latent, forcings))
+        """The newest step; it completes chunk k when it is step k·L + n_context."""
+        length = self.n_context + 1
+        k, position = divmod(self.n_appended, length)
+        if position == self.n_context:
+            context, context_forcings, context_seconds = self.context()
+            self.chunks[k] = Window(context, latent, append_slot(context_forcings, forcings), [*context_seconds, seconds])
+        self.live.append((seconds, latent, forcings))
         self.n_appended += 1
+        span = self.span()
+        for k in [k for k in self.chunks if not self._keeps(k, span)]:
+            del self.chunks[k]
+
+    def _keeps(self, k: int, span: int) -> bool:
+        length = self.n_context + 1
+        first, target = k * length, k * length + self.n_context
+        return first >= self.skip and target >= self.n_appended - span and (k * GOLDEN) % 1.0 < self.size / span
 
     @property
     def context_full(self) -> bool:
-        return len(self.steps) >= self.n_context
+        return len(self.live) == self.n_context
 
     @property
     def latest(self):
-        return self.steps[-1]
+        return self.live[-1]
 
-    def context(self, end: int | None = None):
-        """Latents and forcings of the ``n_context`` steps before step ``end`` (default: the
-        newest), stacked in time, and their valid times."""
-        end = len(self.steps) if end is None else end
-        seconds, latents, forcings = zip(*(self.steps[i] for i in range(end - self.n_context, end)), strict=True)
+    def context(self):
+        """Latents and forcings of the live context, stacked in time, and their valid times."""
+        seconds, latents, forcings = zip(*self.live, strict=True)
         latents = {z: torch.cat([latent[z] for latent in latents], dim=2) for z in latents[0]}
         forcings = {z: torch.cat([f[z] for f in forcings], dim=1) for z in forcings[0]}
         return latents, forcings, list(seconds)
 
-    def window(self, end: int) -> Window:
-        """The window whose target is step ``end``."""
-        context, forcings, seconds = self.context(end)
-        target_seconds, target, target_forcings = self.steps[end]
-        return Window(context, target, append_slot(forcings, target_forcings), [*seconds, target_seconds])
-
     def sample(self) -> list[Window]:
-        """Up to ``batch`` stored windows, at random, without replacement."""
-        n_dropped = self.n_appended - len(self.steps)
-        first = max(self.n_context, self.skip + self.n_context - n_dropped)
-        n_windows = len(self.steps) - first
-        n = min(self.batch, n_windows)
+        """Up to ``batch`` stored chunks, at random, without replacement."""
+        chunks = list(self.chunks.values())
+        n = min(self.batch, len(chunks))
         if n <= 0:
             return []
-        ends = torch.randperm(n_windows, generator=self._rng, device="cpu")[:n] + first
-        return [self.window(end) for end in ends.tolist()]
+        picks = torch.randperm(len(chunks), generator=self._rng, device="cpu")[:n]
+        return [chunks[i] for i in picks.tolist()]

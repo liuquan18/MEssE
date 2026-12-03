@@ -8,8 +8,8 @@ RECONSTRUCTOR  x_t -> E(.|h_t) -> c_t -> D(.|h_t), FieldSpaceNN's `MG_AutoEncode
     level finer than the latent level is folded into the next coarser one. Trained with
     L_recon = per-level MSE(D(E(x_t)), x_t).
 FORECASTER     c̄_{t-H} .. c̄_{t-1} -> ĉ_t, FieldSpaceNN attention blocks on the latent levels.
-    Trained with L_latent = per-level MSE(ĉ_t, c̄_t) over the live window and windows drawn from
-    the replay buffer. The plugin writes D̄(ĉ_{t+1}) - D̄(c̄_t) to ICON.
+    Trained with L_latent = per-level MSE(ĉ_t, c̄_t) over the live window and chunks (whole windows)
+    drawn from the replay buffer. The plugin writes D̄(ĉ_{t+1}) - D̄(c̄_t) to ICON.
 
 The forecaster's loss never reaches the reconstructor; the frozen copy encodes every latent the
 forecaster sees, so its latent space moves slowly. The forcings are not compressed: every block
@@ -321,10 +321,11 @@ def linear_warmup(n_updates: int):
 class OnlineReconstructorForecaster:
     """:class:`ReconstructorForecaster` trained by one :meth:`train_step` per sample step of
     ``sample_seconds``. ``n_owned``: the patch's own tokens (default: all), before its ghosts.
-    Each param group's learning rate ramps up linearly: the reconstructor's and the forecaster's
-    from the first update, the memory gate's from the first update that reads the memory. So
-    does the span the memory is read over, from ``memory_initial_seconds`` to ``memory_seconds``;
-    the ring always holds the whole ``memory_seconds``."""
+    The replay stores and draws whole chunks of n_context + 1 sample steps (`ReplayBuffer`). Each
+    param group's learning rate ramps up linearly: the reconstructor's and the forecaster's from
+    the first update, the memory gate's from the first update that reads the memory. So does the
+    span the memory is read over, from ``memory_initial_seconds`` to ``memory_seconds``; the ring
+    always holds the whole ``memory_seconds``."""
 
     def __init__(self, mgrids, config: Config, sample_seconds: float, device: torch.device, n_owned: int | None = None):
         r, f = config.reconstructor, config.forecaster
@@ -332,7 +333,7 @@ class OnlineReconstructorForecaster:
         def steps(seconds: float) -> int:
             return int(seconds // sample_seconds)
 
-        self.device, self.grad_clip = device, config.training.grad_clip
+        self.device, self.grad_clip, self.sample_seconds = device, config.training.grad_clip, sample_seconds
         self.n_owned = len(mgrids[0]["coords"]) if n_owned is None else n_owned
         memory = None
         if steps(f.memory_seconds):  # the whole span before the live window's context
@@ -368,7 +369,14 @@ class OnlineReconstructorForecaster:
         self.level_loss = MGMultiLoss({str(z): {"MSE_loss": 1.0} for z in self.model.zooms})
         generator = torch.Generator().manual_seed(dist.get_rank() if dist.is_initialized() else 0)
         self.replay_buffer = ReplayBuffer(
-            f.n_context, steps(f.replay_seconds), f.replay_batch, generator, skip=steps(f.replay_skip_seconds)
+            f.n_context,
+            steps(f.replay_seconds),
+            f.replay_batch,
+            generator,
+            skip=steps(f.replay_skip_seconds),
+            final_span=steps(f.replay_span_seconds),
+            span_start=steps(f.replay_span_start_seconds),
+            span_ramp=steps(f.replay_span_warmup_seconds),
         )
 
     def state_dict(self) -> dict:
@@ -453,6 +461,9 @@ class OnlineReconstructorForecaster:
             "latent_mse": latent_parts,
             "latent_persist": self._mean_square(persistence),
         }
+        if self.replay_buffer.size:
+            buffer = self.replay_buffer
+            stats["replay"] = {"span_d": buffer.span() * self.sample_seconds / 86400, "chunks": len(buffer.chunks)}
         if forecaster.memory is not None:
             forecaster.remember(context_seconds[-1])
             age = forecaster.memory_age

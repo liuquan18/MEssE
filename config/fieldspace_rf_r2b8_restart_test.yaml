@@ -72,7 +72,10 @@ forecaster:
   lr_warmup_seconds: 3600
   replay_seconds: 7200
   replay_skip_seconds: 1800
-  replay_batch: 10               # windows drawn per update, on top of the live one
+  replay_batch: 10               # chunks drawn per update, on top of the live window
+  replay_span_seconds: 7200      # span the chunks spread over in the end; = replay_seconds: never grows
+  replay_span_start_seconds: 0   # after the dry run, the span starts to grow
+  replay_span_warmup_seconds: 0  # linear growth of the span
   memory_seconds: 7200
   memory_skip_seconds: 1800
   memory_topk: 32                # entries read per cell and head

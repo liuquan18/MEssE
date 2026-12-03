@@ -21,6 +21,7 @@ LOCAL_POS_CONFIG = REPO_CONFIG.with_name("fieldspace_rf_r2b8_neighbours_local_po
 LOCAL_T3_CONFIG = REPO_CONFIG.with_name("fieldspace_rf_r2b8_local_t3.yaml")
 MEMORY_CONFIG = REPO_CONFIG.with_name("fieldspace_rf_r2b8_kv_memory_local.yaml")
 RAMP_CONFIG = REPO_CONFIG.with_name("fieldspace_rf_r2b8_kv_memory_ramp.yaml")
+YEAR_CONFIG = REPO_CONFIG.with_name("fieldspace_rf_r2b8_year.yaml")
 
 
 def _write(tmp_path, change):
@@ -34,8 +35,8 @@ def _write(tmp_path, change):
 
 @pytest.mark.parametrize(
     "path",
-    [REPO_CONFIG, LON_LAT_CONFIG, NEIGHBOURS_CONFIG, LOCAL_CONFIG, LOCAL_POS_CONFIG, LOCAL_T3_CONFIG, MEMORY_CONFIG, RAMP_CONFIG],
-    ids=["default", "lon_lat", "neighbours", "local", "local_pos", "local_t3", "kv_memory_local", "kv_memory_ramp"],
+    [REPO_CONFIG, LON_LAT_CONFIG, NEIGHBOURS_CONFIG, LOCAL_CONFIG, LOCAL_POS_CONFIG, LOCAL_T3_CONFIG, MEMORY_CONFIG, RAMP_CONFIG, YEAR_CONFIG],
+    ids=["default", "lon_lat", "neighbours", "local", "local_pos", "local_t3", "kv_memory_local", "kv_memory_ramp", "year"],
 )
 def test_repository_config_builds_the_models(path):
     config = load_config(path)
@@ -147,6 +148,18 @@ def test_ramp_config_differs_from_the_memory_config_by_the_span_only():
     assert replace(ramp, forecaster=unramped) == memory
 
 
+def test_only_the_year_config_spreads_the_replay_over_a_growing_span():
+    f = load_config(YEAR_CONFIG).forecaster
+    assert (f.replay_seconds, f.replay_span_seconds, f.replay_span_start_seconds, f.replay_span_warmup_seconds) == (
+        864000, 2592000, 2592000, 2592000
+    )
+    for path in (REPO_CONFIG, LON_LAT_CONFIG, NEIGHBOURS_CONFIG, LOCAL_CONFIG, LOCAL_POS_CONFIG, LOCAL_T3_CONFIG, MEMORY_CONFIG, RAMP_CONFIG):
+        other = load_config(path).forecaster
+        assert (other.replay_span_seconds, other.replay_span_start_seconds, other.replay_span_warmup_seconds) == (
+            other.replay_seconds, 0, 0
+        )
+
+
 def test_lon_lat_config_differs_from_the_default_only_by_the_position():
     default, lon_lat = load_config(REPO_CONFIG), load_config(LON_LAT_CONFIG)
     assert lon_lat.forcings.statics == ["orography", "position"] and default.forcings.statics == ["orography"]
@@ -174,6 +187,8 @@ def test_lon_lat_config_differs_from_the_default_only_by_the_position():
         (lambda raw: raw["forecaster"].pop("memory_topk"), "missing keys \\['memory_topk'\\]"),
         (lambda raw: raw["forecaster"].update(attention="regional"), "forecaster.attention must be one of"),
         (lambda raw: raw["forecaster"].pop("memory_initial_seconds"), "missing keys \\['memory_initial_seconds'\\]"),
+        (lambda raw: raw["forecaster"].pop("replay_span_seconds"), "missing keys \\['replay_span_seconds'\\]"),
+        (lambda raw: raw["forecaster"].update(replay_span_seconds=3600), "forecaster.replay_span_seconds must be >= replay_seconds"),
         (lambda raw: raw["forecaster"].update(memory_initial_seconds=600), "forecaster.memory_initial_seconds must be in"),
         (
             lambda raw: raw["forecaster"].update(memory_seconds=3600, memory_initial_seconds=0),
