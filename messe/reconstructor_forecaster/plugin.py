@@ -3,8 +3,15 @@ rank per ICON work rank and GPU, with the settings of the YAML file named by MES
 
 Every sample interval of model time: first a dry run for the per-cell mean/std of the field, then
 one update and the forecast for the next sample step, which goes to ``var_predict`` then.
+
+At every ICON checkpoint the state goes to MESSE_STATE_DIR, stamped with the model time: the shared
+part (weights, optimizer, ...) from rank 0, kept for good, and each rank's own part (normalizer,
+replay buffer, key/value memory, forecast in flight), kept for the newest two stamps. A run that ICON
+restarts goes on from the state of its restart time, so it continues as if never stopped.
 """
 
+import glob
+import math
 import os
 import shutil
 import time
@@ -27,13 +34,19 @@ from messe.reconstructor_forecaster.model import OnlineReconstructorForecaster
 DOMAIN_ID = 1
 DEVICE = torch.device("cuda", 0)
 SEED = 42
-CHECKPOINT = os.path.abspath(os.path.join("saved_models", "fieldspace_rf_online.pt"))
+STATE_DIR = os.path.abspath(os.environ["MESSE_STATE_DIR"])
+CHECKPOINT = os.path.join(STATE_DIR, "fieldspace_rf_online.pt")  # latest weights, for offline use
+KEEP_OWN_STATES = 2
 READ = comin.COMIN_FLAG_READ | comin.COMIN_FLAG_DEVICE
 WRITE = comin.COMIN_FLAG_WRITE | comin.COMIN_FLAG_DEVICE
 
 
 def _model_seconds() -> float:
     return parse_icon_datetime(comin.current_get_datetime()).timestamp()
+
+
+def _stamp(iso: str) -> str:
+    return parse_icon_datetime(iso).strftime("%Y%m%dT%H%M%S")
 
 
 def _synchronized_clock() -> float:
@@ -61,7 +74,8 @@ class Plugin:
         surface_height = self.icon_cells.rows(np.asarray(cells.hhl)[:, -1:])
         self.static_forcing = static_forcings(config.forcings.statics, self.tokenizer, surface_height)
 
-        self.start = parse_icon_datetime(comin.descrdata_get_simulation_interval().run_start).timestamp()
+        interval = comin.descrdata_get_simulation_interval()
+        self.start = parse_icon_datetime(interval.exp_start).timestamp()
         stride, self.sample_seconds = sample_interval(config.run.sample_seconds, comin.descrdata_get_timesteplength(DOMAIN_ID))
         self.normalizer = RunningMeanStd(self._steps(config.run.dry_run_seconds))
         self.forcing_normalizer: MeanStdNormalizer | None = None
@@ -69,8 +83,11 @@ class Plugin:
         self.trainer = OnlineReconstructorForecaster(
             self.tokenizer.mgrids, config, self.sample_seconds, DEVICE, n_owned=self.tokenizer.n_owned_tokens
         )
-        self.step = self._restore()
         self.forecast: torch.Tensor | None = None
+        self.previous_field: torch.Tensor | None = None
+        self.step = 0
+        if _stamp(interval.run_start) != _stamp(interval.exp_start):
+            self._restore(_stamp(interval.run_start))
         self.log_rows: list[dict] = []
         self._describe(stride)
 
@@ -82,14 +99,27 @@ class Plugin:
     def _steps(self, seconds: float) -> int:
         return int(seconds // self.sample_seconds)
 
-    def _restore(self) -> int:
-        """The trainer from the checkpoint, if there is one; the sample step to go on from."""
-        if not os.path.exists(CHECKPOINT):
-            return 0
-        checkpoint = torch.load(CHECKPOINT, map_location=DEVICE)
-        self.trainer.load_state_dict(checkpoint)
-        comin.print_info(f"restored {CHECKPOINT} at step {checkpoint['step']}")
-        return checkpoint["step"]
+    def _state_paths(self, stamp: str) -> tuple[str, str]:
+        """The shared state file and this rank's own one."""
+        own = f"rf_{stamp}_rank{self.comm.Get_rank():03d}.pt"
+        return os.path.join(STATE_DIR, f"rf_{stamp}.pt"), os.path.join(STATE_DIR, own)
+
+    def _restore(self, stamp: str) -> None:
+        """Everything as it was when ICON wrote the restart this run starts from."""
+        shared_path, own_path = self._state_paths(stamp)
+        shared = torch.load(shared_path, map_location=DEVICE, weights_only=True)
+        own = torch.load(own_path, map_location=DEVICE, weights_only=True)
+        if shared["forcings"] != self.config.forcings.names:
+            raise RuntimeError(f"{shared_path} has the forcings {shared['forcings']}, the config {self.config.forcings.names}")
+        if not torch.equal(own["icon_ids"].cpu(), torch.from_numpy(self.tokenizer.icon_ids)):
+            raise RuntimeError(f"{own_path} is of another patch: ICON's decomposition or the rank count changed")
+        self.trainer.load_state_dict(shared)
+        self.trainer.load_stream_state_dict(own["stream"])
+        self.normalizer.load_state_dict(own["normalizer"])
+        if shared["forcing_mean"] is not None:  # None: saved during the dry run
+            self.forcing_normalizer = MeanStdNormalizer({"mean": shared["forcing_mean"], "std": shared["forcing_std"]}, {})
+        self.forecast, self.previous_field, self.step = own["forecast"], own["previous_field"], shared["step"]
+        comin.print_info(f"restored {shared_path} and the ranks' own states at step {self.step}")
 
     def _describe(self, stride: int) -> None:
         f, s = self.config.forecaster, self.sample_seconds
@@ -136,19 +166,39 @@ class Plugin:
         icon_forcing = self.tokenizer.gather(self.icon_cells.read(*self.forcing_vars))
         if self.forcing_normalizer is None:
             self.forcing_normalizer = self._start_training(now, icon_forcing)
-        fc_rmse = self._write_forecast(field)
+        verification = self._write_forecast(field)
 
         start = _synchronized_clock()
         levels = self.tokenizer.split(self.normalizer.normalize(field))
         stats = self.trainer.train_step(levels, self._forcing_levels(now, icon_forcing), now)
         self.forecast = self._next_forecast(field, icon_forcing, now + self.sample_seconds)
+        self.previous_field = field
         train_s = _synchronized_clock() - start
 
         if stats:
-            self._log({**stats, "fc_rmse": fc_rmse, "train_s": train_s})
+            self._log({**stats, **verification, "train_s": train_s})
         self.step += 1
         if self.step % max(1, self._steps(self.config.run.save_interval_seconds)) == 0:
             self._save_checkpoint()
+
+    def save_state(self) -> None:
+        """Collective, at every ICON checkpoint: the state to go on from at this model time."""
+        stamp = _stamp(comin.current_get_datetime())
+        shared_path, own_path = self._state_paths(stamp)
+        if self.comm.Get_rank() == 0:
+            save_checkpoint(shared_path, self._shared_state())
+        save_checkpoint(own_path, {
+            "icon_ids": torch.from_numpy(self.tokenizer.icon_ids),
+            "normalizer": self.normalizer.state_dict(),
+            "stream": self.trainer.stream_state_dict(),
+            "forecast": self.forecast,
+            "previous_field": self.previous_field,
+        })
+        self.comm.Barrier()  # every rank's state of this stamp is complete before older ones go
+        own_states = sorted(glob.glob(os.path.join(STATE_DIR, f"rf_*_rank{self.comm.Get_rank():03d}.pt")))
+        for old in own_states[:-KEEP_OWN_STATES]:
+            os.remove(old)
+        comin.print_info(f"state at step {self.step}, {comin.current_get_datetime()}: {shared_path} and one file per rank")
 
     def close(self) -> None:
         dist.destroy_process_group()
@@ -187,14 +237,23 @@ class Plugin:
         mean, mean_square = torch.from_numpy(sums).to(DEVICE) / self.comm.allreduce(len(owned))
         return mean.float(), (mean_square - mean**2).clamp(min=1e-12).sqrt().float()
 
-    def _write_forecast(self, field: torch.Tensor) -> float | None:
-        """Collective: the forecast made one sample step ago into ``var_predict``; its RMSE
-        against ``field``, None without one."""
+    def _write_forecast(self, field: torch.Tensor) -> dict:
+        """Collective: the forecast made one sample step ago into ``var_predict``. Its RMSE against
+        ``field`` on this rank's own cells, and that of the forecast and of persistence over the
+        globe; empty without a forecast."""
         if self.forecast is None:
-            return None
+            return {}
         self.icon_cells.write(self.predict_var, self.tokenizer.scatter(self.forecast))
-        error = (self.forecast - field)[: self.tokenizer.n_owned_cells]
-        return float(error.square().mean().sqrt())
+        owned = slice(0, self.tokenizer.n_owned_cells)
+        error = (self.forecast - field)[owned].square()
+        persistence = (self.previous_field - field)[owned].square()
+        sums = np.array([error.sum().item(), persistence.sum().item(), error.numel()], dtype=np.float64)
+        self.comm.Allreduce(MPI.IN_PLACE, sums)
+        return {
+            "fc_rmse": float(error.mean().sqrt()),
+            "fc_rmse_global": math.sqrt(sums[0] / sums[2]),
+            "persist_rmse_global": math.sqrt(sums[1] / sums[2]),
+        }
 
     def _next_forecast(self, field: torch.Tensor, icon_forcing: torch.Tensor, seconds: float) -> torch.Tensor | None:
         increment = self.trainer.predict_increment(seconds, self._forcing_levels(seconds, icon_forcing))
@@ -218,25 +277,31 @@ class Plugin:
         if "memory" in means:
             losses += " memory[" + " ".join(f"{key}={value:.4g}" for key, value in means["memory"].items()) + "]"
         comin.print_info(
-            f"step={self.step} fc_rmse={means['fc_rmse']:.4f} {losses} "
+            f"step={self.step} fc_rmse={means['fc_rmse']:.4f} fc_rmse_global={means['fc_rmse_global']:.4f} "
+            f"persist_rmse_global={means['persist_rmse_global']:.4f} {losses} "
             f"train_s={means['train_s']:.2f} torch_peak_GiB={torch.cuda.max_memory_allocated() / 2**30:.1f}"
         )
 
+    def _shared_state(self) -> dict:
+        """The state every rank has the same of."""
+        forcing = self.forcing_normalizer
+        return {
+            **self.trainer.state_dict(),
+            "step": self.step,
+            "forcings": self.config.forcings.names,
+            "forcing_mean": forcing and forcing.mean,
+            "forcing_std": forcing and forcing.std,
+        }
+
     def _save_checkpoint(self) -> None:
+        """The latest weights, overwritten; never read to go on, see `save_state`."""
         if self.comm.Get_rank() == 0:
-            save_checkpoint(CHECKPOINT, {
-                **self.trainer.state_dict(),
-                "step": self.step,
-                "norm_mean": self.normalizer.mean,
-                "norm_std": self.normalizer.std,
-                "forcings": self.config.forcings.names,
-                "forcing_mean": self.forcing_normalizer.mean,
-                "forcing_std": self.forcing_normalizer.std,
-            })
+            save_checkpoint(CHECKPOINT, {**self._shared_state(), "norm_mean": self.normalizer.mean, "norm_std": self.normalizer.std})
         comin.print_info(f"checkpoint at step {self.step}, {comin.current_get_datetime()}: {CHECKPOINT}")
 
 
 plugin = Plugin(os.environ["MESSE_RF_CONFIG"])
 comin.EP_SECONDARY_CONSTRUCTOR(plugin.get_variables)
 comin.EP_ATM_WRITE_OUTPUT_BEFORE(plugin.sample_step)
+comin.EP_ATM_CHECKPOINT_ENTER(plugin.save_state)
 comin.EP_DESTRUCTOR(plugin.close)

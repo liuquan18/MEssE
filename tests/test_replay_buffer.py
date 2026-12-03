@@ -63,3 +63,24 @@ def test_replay_off_draws_no_random_numbers():
         buffer.append(T0 + k * DT, *_step(k))
     assert len(buffer.steps) == 2 and buffer.context_full
     assert buffer.sample() == [] and torch.equal(rng.get_state(), state)
+
+
+def test_replay_buffer_state_round_trip_draws_the_same_windows(tmp_path):
+    """Stored steps, counters (the skip) and the random draws go on after a weights-only reload."""
+    def filled():
+        buffer = ReplayBuffer(n_context=2, size=4, batch=2, generator=torch.Generator().manual_seed(0), skip=1)
+        for k in range(7):
+            buffer.append(T0 + k * DT, *_step(k))
+        return buffer
+
+    whole, before = filled(), filled()
+    torch.save(before.state_dict(), tmp_path / "replay.pt")
+    after = ReplayBuffer(n_context=2, size=4, batch=2, generator=torch.Generator().manual_seed(99), skip=1)
+    after.load_state_dict(torch.load(tmp_path / "replay.pt", weights_only=True), torch.device("cpu"))
+    assert after.n_appended == 7 and len(after.steps) == 6
+    for k in range(7, 10):
+        for buffer in (whole, after):
+            buffer.append(T0 + k * DT, *_step(k))
+        drawn = [buffer.sample() for buffer in (whole, after)]
+        assert [w.seconds for w in drawn[0]] == [w.seconds for w in drawn[1]]
+        assert all(torch.equal(a.target[0], b.target[0]) for a, b in zip(*drawn, strict=True))

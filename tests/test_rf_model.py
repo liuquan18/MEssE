@@ -573,7 +573,8 @@ def test_memory_changes_nothing_until_an_entry_is_visible():
         s_on = _train_patch_from(on, k, k + 1)
         if N_CONTEXT <= k < 2 * N_CONTEXT:
             assert {key: s_on[key] for key in s_off} == s_off, k
-            assert s_on["memory"] == {"gate": 0.5, "scale": pytest.approx(10.0), "age_h": 0.0}
+            expected = {"gate": 0.5, "scale": pytest.approx(10.0), "age_h": 0.0, "span_h": 20 * DT / 3600}
+            assert s_on["memory"] == expected
             weights_on = on.model.state_dict()
             assert all(torch.equal(v, weights_on[key]) for key, v in off.model.state_dict().items()), k
     assert s_on["latent_mse"] != s_off["latent_mse"] and s_on["recon"] == s_off["recon"]
@@ -688,3 +689,37 @@ def test_memory_gate_and_scale_have_their_own_learning_rate_and_are_checkpointed
     restored.model.load_state_dict(trainer.model.state_dict())
     assert torch.equal(restored.model.forecaster.memory_gate, forecaster.memory_gate)
     assert "forecaster.memory_gate" not in _neighbour_trainer().model.state_dict()
+
+
+def test_a_restarted_trainer_goes_on_exactly_as_the_uninterrupted_one(tmp_path):
+    """What the plugin saves at an ICON checkpoint, the shared state and each rank's own stream state,
+    through torch.save and a weights-only load into a new trainer: the following updates give the same
+    losses, increments and weights as the trainer that was never stopped, bit for bit. The break falls
+    inside every ramp and after the memory and replay have started."""
+    forecaster = {
+        **MEMORY, "n_blocks": 2, "replay_seconds": 4 * DT, "replay_batch": 2, "replay_skip_seconds": DT,
+        "memory_seconds": 8 * DT, "memory_initial_seconds": 2 * DT, "memory_span_warmup_seconds": 6 * DT,
+        "memory_skip_seconds": DT, "lr_warmup_seconds": 12 * DT, "memory_gate_lr_warmup_seconds": 6 * DT,
+    }
+    reconstructor = {"lr_warmup_seconds": 12 * DT}
+    whole = _neighbour_trainer(forecaster=forecaster, reconstructor=reconstructor)
+    before = _neighbour_trainer(forecaster=forecaster, reconstructor=reconstructor)
+    n_break, n_end = 2 * N_CONTEXT + 3, 2 * N_CONTEXT + 10
+    _train_patch_from(whole, 0, n_break)
+    _train_patch_from(before, 0, n_break)
+    assert 0 < before.n_memory_updates < 6 and before.model.forecaster.memory.n_offered > 1
+    path = tmp_path / "state.pt"
+    torch.save({"shared": before.state_dict(), "own": before.stream_state_dict()}, path)
+    state = torch.load(path, weights_only=True)
+
+    after = _neighbour_trainer(forecaster=forecaster, reconstructor=reconstructor)
+    after.load_state_dict(state["shared"])
+    after.load_stream_state_dict(state["own"])
+    for k in range(n_break, n_end):
+        assert _train_patch_from(after, k, k + 1) == _train_patch_from(whole, k, k + 1), k
+        forcings = _means(_patch_values(whole, 50 + k + 1, N_FORCINGS))
+        increments = [t.predict_increment(T0 + (k + 1) * DT, forcings) for t in (whole, after)]
+        assert all(torch.equal(a, b) for a, b in zip(increments[0].values(), increments[1].values(), strict=True))
+    weights = after.model.state_dict()
+    assert all(torch.equal(v, weights[key]) for key, v in whole.model.state_dict().items())
+    assert after.n_memory_updates == whole.n_memory_updates

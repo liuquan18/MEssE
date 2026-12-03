@@ -168,3 +168,16 @@ def test_without_visible_entries_the_gate_and_scale_still_get_a_zero_gradient(wr
     out, _ = memory.attend(q, k, v, _times(0), gate, log_scale)
     out.sum().backward()
     assert torch.equal(gate.grad, torch.zeros(HEADS)) and torch.equal(log_scale.grad, torch.zeros(HEADS))
+
+
+@pytest.mark.parametrize("n_steps", [1, 9])  # nothing stored yet (skip), and a ring that has wrapped
+def test_state_round_trip_keeps_entries_counters_and_the_next_slot(tmp_path, n_steps):
+    before = _filled(n_steps, size=4, skip=1)
+    torch.save(before.state_dict(), tmp_path / "memory.pt")
+    after = KVMemory(4, 1e9, 3, WINDOW, 1)
+    after.load_state_dict(torch.load(tmp_path / "memory.pt", weights_only=True), torch.device("cpu"))
+    for memory in (before, after):
+        memory.write(*_entry(n_steps), T0 + n_steps * DT)
+    for name in ("keys", "values", "seconds"):  # empty slots have NaN stamps
+        torch.testing.assert_close(getattr(after, name), getattr(before, name), rtol=0, atol=0, equal_nan=True)
+    assert (after.n_offered, after._next) == (before.n_offered, before._next)

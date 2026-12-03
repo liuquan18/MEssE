@@ -36,3 +36,16 @@ def test_save_checkpoint_replaces_the_file_and_loads_without_pickled_code(tmp_pa
         save_checkpoint(path, {"step": step, "forcings": ["sic"], "mean": torch.ones(3)})
     loaded = torch.load(path, weights_only=True)
     assert loaded["step"] == 2 and loaded["forcings"] == ["sic"] and not (tmp_path / "saved_models" / "model.pt.tmp").exists()
+
+
+def test_running_mean_std_state_round_trip_mid_dry_run_and_after(tmp_path):
+    whole, before = RunningMeanStd(n_samples=4), RunningMeanStd(n_samples=4)
+    for value in (1.0, 2.0):
+        whole.update(torch.full((2,), value))
+        before.update(torch.full((2,), value))
+    save_checkpoint(str(tmp_path / "s.pt"), before.state_dict())
+    after = RunningMeanStd(n_samples=4)
+    after.load_state_dict(torch.load(tmp_path / "s.pt", weights_only=True))
+    for value in (3.0, 6.0):
+        assert whole.update(torch.full((2,), value)) == after.update(torch.full((2,), value))
+    assert torch.equal(whole.mean, after.mean) and torch.equal(whole.std, after.std)

@@ -35,6 +35,20 @@ class KVMemory:
         self.n_offered = 0
         self._next = 0
 
+    def state_dict(self) -> dict:
+        """The stored entries and counters, on the CPU; the span is set by the trainer."""
+        stored = {name: getattr(self, name) for name in ("keys", "values", "seconds")}
+        return {
+            **{name: None if t is None else t.cpu() for name, t in stored.items()},
+            "n_offered": self.n_offered,
+            "next": self._next,
+        }
+
+    def load_state_dict(self, state: dict, device: torch.device) -> None:
+        for name in ("keys", "values", "seconds"):
+            setattr(self, name, None if state[name] is None else state[name].to(device))
+        self.n_offered, self._next = state["n_offered"], state["next"]
+
     def write(self, k: torch.Tensor, v: torch.Tensor, seconds: float) -> None:
         """Store the own-cell keys and values (heads, cells, channels) of the
         window whose last context step is at ``seconds``. Keys are stored

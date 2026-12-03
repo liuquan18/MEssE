@@ -30,6 +30,10 @@ def append_slot(forcings: Forcings, slot: Forcings) -> Forcings:
     return {z: torch.cat([f, slot[z]], dim=1) for z, f in forcings.items()}
 
 
+def _moved(levels: dict, device) -> dict:
+    return {z: t.to(device) for z, t in levels.items()}
+
+
 class ReplayBuffer:
     """Frozen latents, forecaster forcings and valid times of the last ``n_context + size``
     sample steps, each stored once. The newest ``n_context`` are the live context; every older
@@ -41,6 +45,20 @@ class ReplayBuffer:
         self.steps = deque(maxlen=n_context + size)  # (seconds, latent, forcings), oldest first
         self.n_appended = 0
         self._rng = generator
+
+    def state_dict(self) -> dict:
+        """Everything to go on after a restart, on the CPU."""
+        return {
+            "steps": [(seconds, _moved(latent, "cpu"), _moved(forcings, "cpu")) for seconds, latent, forcings in self.steps],
+            "n_appended": self.n_appended,
+            "rng": self._rng.get_state(),
+        }
+
+    def load_state_dict(self, state: dict, device: torch.device) -> None:
+        self.steps.clear()
+        self.steps.extend((s, _moved(latent, device), _moved(f, device)) for s, latent, f in state["steps"])
+        self.n_appended = state["n_appended"]
+        self._rng.set_state(state["rng"].cpu())
 
     def append(self, seconds: float, latent: Levels, forcings: Forcings) -> None:
         self.steps.append((seconds, latent, forcings))

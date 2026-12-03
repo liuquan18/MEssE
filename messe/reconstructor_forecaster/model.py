@@ -376,12 +376,25 @@ class OnlineReconstructorForecaster:
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self.scheduler.state_dict(),
+            "n_memory_updates": self.n_memory_updates,
         }
 
     def load_state_dict(self, state: dict) -> None:
         self.model.load_state_dict(state["model_state_dict"])
         self.optimizer.load_state_dict(state["optimizer_state_dict"])
         self.scheduler.load_state_dict(state["scheduler_state_dict"])
+        self.n_memory_updates = state["n_memory_updates"]
+
+    def stream_state_dict(self) -> dict:
+        """This rank's own part of the state, which follows its patch's data: the replay buffer
+        and the key/value memory (None without one)."""
+        memory = self.model.forecaster.memory
+        return {"replay": self.replay_buffer.state_dict(), "memory": memory and memory.state_dict()}
+
+    def load_stream_state_dict(self, state: dict) -> None:
+        self.replay_buffer.load_state_dict(state["replay"], self.device)
+        if self.model.forecaster.memory is not None:
+            self.model.forecaster.memory.load_state_dict(state["memory"], self.device)
 
     def _owned(self, levels: Levels) -> Levels:
         return {z: t[:, :, :, : self.n_owned * 4**z] for z, t in levels.items()}

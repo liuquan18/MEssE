@@ -38,6 +38,13 @@ class RunningMeanStd:
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / self.std
 
+    def state_dict(self) -> dict:
+        return {name: getattr(self, name) for name in ("count", "_sum", "_sum_sq", "mean", "std")}
+
+    def load_state_dict(self, state: dict) -> None:
+        for name, value in state.items():
+            setattr(self, name, value)
+
 
 def mean_stats(rows: Sequence[dict]) -> dict:
     """Mean over rows with the same keys, whose values are numbers or ``{level: number}``."""

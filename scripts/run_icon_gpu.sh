@@ -74,7 +74,17 @@ getexp_key() {
 SCRIPT_DIR="$(getexp_key SCRIPT_DIR)"
 WORK_DIR="$(getexp_key WORK_DIR)"
 
-# A leftover saved_models/ in the run directory would be resumed by the plugin.
+# An experiment that has run a chunk has a date file (mkexp writes it for the next chunk). Starting
+# it over would delete its restarts and the plugin's states below, so refuse.
+DATE_FILE="${SCRIPT_DIR}/${EXPERIMENT_NAME}.date"
+if [[ -f "$DATE_FILE" ]]; then
+    echo "Error: ${EXPERIMENT_NAME} has already run up to $(cat "$DATE_FILE")." >&2
+    echo "       Continue it:  cd ${SCRIPT_DIR} && sbatch ${EXPERIMENT_NAME}.run" >&2
+    echo "       Start over:   delete ${DATE_FILE} and run this script again (deletes ${WORK_DIR})." >&2
+    exit 1
+fi
+
+# Start from nothing: no old run directories, restarts or plugin states.
 if [[ -d "$WORK_DIR" ]]; then
     echo "Cleaning existing run directory: ${WORK_DIR}"
     rm -rf "${WORK_DIR}"
