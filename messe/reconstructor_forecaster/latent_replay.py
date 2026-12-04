@@ -9,7 +9,9 @@ from typing import NamedTuple
 
 import torch
 
-from messe.reconstructor_forecaster.icon_tokenizer import Forcings, Levels
+from messe.common_utils.training import linear_ramp
+from messe.reconstructor_forecaster.config import ReplayConfig, sample_steps
+from messe.reconstructor_forecaster.icon_tokenizer import ForcingLevels, Levels
 
 GOLDEN = (math.sqrt(5) - 1) / 2
 
@@ -19,7 +21,7 @@ class Window(NamedTuple):
 
     context: Levels  # c̄_{t-H} .. c̄_{t-1}
     target: Levels  # c̄_t
-    forcings: Forcings  # of the context steps, then of the target step
+    forcings: ForcingLevels  # of the context steps, then of the target step
     seconds: list  # valid times of the context steps, then of the target; one row per window in a batch
 
 
@@ -30,7 +32,7 @@ def stack_windows(windows: list[Window]) -> Window:
     return Window(cat("context"), cat("target"), cat("forcings"), [w.seconds for w in windows])
 
 
-def append_slot(forcings: Forcings, slot: Forcings) -> Forcings:
+def append_slot(forcings: ForcingLevels, slot: ForcingLevels) -> ForcingLevels:
     return {z: torch.cat([f, slot[z]], dim=1) for z, f in forcings.items()}
 
 
@@ -64,18 +66,42 @@ class ReplayBuffer:
         size: int,
         batch: int,
         generator: torch.Generator,
-        skip: int = 0,
-        final_span: int | None = None,
-        span_start: int = 0,
-        span_ramp: int = 0,
+        skip: int,
+        final_span: int,
+        span_start: int,
+        span_ramp: int,
     ):
         self.n_context, self.size, self.batch, self.skip = n_context, size, batch, skip
-        self.final_span = size if final_span is None else final_span
-        self.span_start, self.span_ramp = span_start, span_ramp
+        self.final_span, self.span_start, self.span_ramp = final_span, span_start, span_ramp
         self.live = deque(maxlen=n_context)  # (seconds, latent, forcings), oldest first
         self.chunks: dict[int, Window] = {}  # by chunk number, oldest first
         self.n_appended = 0
         self._rng = generator
+
+    @classmethod
+    def of(cls, config: ReplayConfig, n_context: int, sample_seconds: float, generator: torch.Generator):
+        steps = lambda seconds: sample_steps(seconds, sample_seconds)  # noqa: E731
+        return cls(
+            n_context,
+            steps(config.seconds),
+            config.batch,
+            generator,
+            skip=steps(config.skip_seconds),
+            final_span=steps(config.span_seconds),
+            span_start=steps(config.span_start_seconds),
+            span_ramp=steps(config.span_warmup_seconds),
+        )
+
+    def describe(self) -> str:
+        length = self.n_context + 1
+        return (
+            f"latent replay: keeps {self.size // length} chunks of {length} sample steps (one window each), as "
+            f"many latents as {self.size} sample steps; their targets lie in the last {self.size} sample steps, "
+            f"a span that grows linearly to {self.final_span} over {self.span_ramp} sample steps from "
+            f"{self.span_start} sample steps after the dry run, with the chunks spread evenly over it; draws "
+            f"{self.batch} per update; chunks touching the first {self.skip} sample steps after the dry run are "
+            f"never stored"
+        )
 
     def state_dict(self) -> dict:
         """Everything to go on after a restart, on the CPU."""
@@ -95,26 +121,7 @@ class ReplayBuffer:
 
     def span(self) -> int:
         """Sample steps the chunks' targets lie in now."""
-        growth = min(1.0, max(0, self.n_appended - self.span_start) / max(1, self.span_ramp))
-        return round(self.size + (self.final_span - self.size) * growth)
-
-    def append(self, seconds: float, latent: Levels, forcings: Forcings) -> None:
-        """The newest step; it completes chunk k when it is step k·L + n_context."""
-        length = self.n_context + 1
-        k, position = divmod(self.n_appended, length)
-        if position == self.n_context:
-            context, context_forcings, context_seconds = self.context()
-            self.chunks[k] = Window(context, latent, append_slot(context_forcings, forcings), [*context_seconds, seconds])
-        self.live.append((seconds, latent, forcings))
-        self.n_appended += 1
-        span = self.span()
-        for k in [k for k in self.chunks if not self._keeps(k, span)]:
-            del self.chunks[k]
-
-    def _keeps(self, k: int, span: int) -> bool:
-        length = self.n_context + 1
-        first, target = k * length, k * length + self.n_context
-        return first >= self.skip and target >= self.n_appended - span and (k * GOLDEN) % 1.0 < self.size / span
+        return round(self.size + (self.final_span - self.size) * linear_ramp(self.n_appended, self.span_start, self.span_ramp))
 
     @property
     def context_full(self) -> bool:
@@ -122,6 +129,7 @@ class ReplayBuffer:
 
     @property
     def latest(self):
+        """(seconds, latent, forcings) of the newest step."""
         return self.live[-1]
 
     def context(self):
@@ -131,11 +139,29 @@ class ReplayBuffer:
         forcings = {z: torch.cat([f[z] for f in forcings], dim=1) for z in forcings[0]}
         return latents, forcings, list(seconds)
 
+    def window(self, latent: Levels, forcings: ForcingLevels, seconds: float) -> Window:
+        """The live context, then the step at ``seconds`` as the target."""
+        context, context_forcings, context_seconds = self.context()
+        return Window(context, latent, append_slot(context_forcings, forcings), [*context_seconds, seconds])
+
+    def append(self, seconds: float, latent: Levels, forcings: ForcingLevels) -> None:
+        """The newest step; it completes chunk k when it is step k·L + n_context."""
+        k, position = divmod(self.n_appended, self.n_context + 1)
+        if position == self.n_context:
+            self.chunks[k] = self.window(latent, forcings, seconds)
+        self.live.append((seconds, latent, forcings))
+        self.n_appended += 1
+        span = self.span()
+        for k in [k for k in self.chunks if not self._keeps(k, span)]:
+            del self.chunks[k]
+
+    def _keeps(self, k: int, span: int) -> bool:
+        first = k * (self.n_context + 1)
+        target = first + self.n_context
+        return first >= self.skip and target >= self.n_appended - span and (k * GOLDEN) % 1.0 < self.size / span
+
     def sample(self) -> list[Window]:
         """Up to ``batch`` stored chunks, at random, without replacement."""
         chunks = list(self.chunks.values())
-        n = min(self.batch, len(chunks))
-        if n <= 0:
-            return []
-        picks = torch.randperm(len(chunks), generator=self._rng, device="cpu")[:n]
+        picks = torch.randperm(len(chunks), generator=self._rng, device="cpu")[: self.batch]
         return [chunks[i] for i in picks.tolist()]

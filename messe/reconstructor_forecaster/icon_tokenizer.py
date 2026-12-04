@@ -2,8 +2,8 @@
 FieldSpaceNN's datasets make with `encode_zooms`.
 
 A token is one backbone cell (e.g. R2B4) with all its finer cell residuals. It goes to the rank that
-owns most of its finest cells in ICON's decomposition. A rank's patch is its tokens, then
-(``ghost_rings``) the other ranks' tokens that touch them, each in ML order::
+owns most of its finest cells in ICON's decomposition. A rank's patch is its tokens, then the ghost
+tokens: the other ranks' tokens that touch them, each in ML order::
 
     owned ICON cells --gather--> patch field (n_cells, k) --split--> levels {zoom: (1, 1, 1, n_zoom, k, 1)}
     owned ICON cells <--scatter-- patch field             <--join--- levels
@@ -22,7 +22,7 @@ from messe.common_utils.nested_grid import ghost_cells, patch_mgrid
 from messe.common_utils.redistribution import Redistribution
 
 Levels = dict[int, torch.Tensor]  # {zoom: (b, v=1, t, n_zoom, d=nlev, f)}, FieldSpaceNN's layout
-Forcings = dict[int, torch.Tensor]  # {zoom: (b, t, n_zoom, n_forcings)}; {} without forcings
+ForcingLevels = dict[int, torch.Tensor]  # {zoom: (b, t, n_zoom, n_forcings)}
 
 
 def sample_configs(n_past: int, n_future: int, zooms: Sequence[int]) -> dict[int, dict]:
@@ -43,10 +43,8 @@ def join_levels(levels: Levels, zooms: Sequence[int]) -> torch.Tensor:
     return x.reshape(-1, x.shape[-2])
 
 
-def level_means(values: torch.Tensor, zooms: Sequence[int]) -> Forcings:
-    """(n_fine, k) -> the means over each zoom's cells; {} for k = 0."""
-    if not values.shape[1]:
-        return {}
+def level_means(values: torch.Tensor, zooms: Sequence[int]) -> ForcingLevels:
+    """(n_fine, k) -> the means over each zoom's cells."""
     h = values[None, None, :, None]  # to_zoom's (b, t, n, d, f)
     return {z: to_zoom(h, zooms[-1], z)[0][:, :, :, 0] for z in zooms}
 
@@ -68,7 +66,7 @@ class IconTokenizer:
     tokens_per_rank: np.ndarray
 
     @classmethod
-    def build(cls, comm, icon_cells: OwnedCells, ml_grid: list[dict], levels: Sequence[int], ghost_rings: bool):
+    def build(cls, comm, icon_cells: OwnedCells, ml_grid: list[dict], levels: Sequence[int]):
         """Collective. ``ml_grid``: `build_ml_grid` of the globe for ``levels``."""
         n_cells = len(ml_grid[-1]["file_index"])
         if comm.allreduce(len(icon_cells.ids)) != n_cells:
@@ -78,8 +76,7 @@ class IconTokenizer:
         owner = _token_owner(comm, owned_ml_ids // refinement, len(ml_grid[0]["file_index"]))
         tokens = np.flatnonzero(owner == comm.Get_rank())
         n_owned_tokens = len(tokens)
-        if ghost_rings:
-            tokens = np.concatenate([tokens, ghost_cells(tokens, ml_grid[0]["adjc"].numpy())])
+        tokens = np.concatenate([tokens, ghost_cells(tokens, ml_grid[0]["adjc"].numpy())])
         patch_ml_ids = (tokens[:, None] * refinement + np.arange(refinement)).ravel()
         owned_patch_ids = patch_ml_ids[: n_owned_tokens * refinement]
         device = icon_cells.idx.device
@@ -128,7 +125,7 @@ class IconTokenizer:
     def join(self, levels: Levels) -> torch.Tensor:
         return join_levels(levels, self.zooms)
 
-    def means(self, values: torch.Tensor) -> Forcings:
+    def means(self, values: torch.Tensor) -> ForcingLevels:
         return level_means(values, self.zooms)
 
     def per_cell(self, token_values: torch.Tensor) -> torch.Tensor:

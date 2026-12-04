@@ -73,8 +73,6 @@ class OwnedCells:
 
 def sample_interval(wanted_seconds: float, step_seconds: float) -> tuple[int, int]:
     """``(steps, seconds)`` of the whole number of ICON steps nearest to ``wanted_seconds``, at least one."""
-    if step_seconds <= 0:
-        raise ValueError(f"step_seconds must be positive, got {step_seconds}")
     stride = max(1, round(wanted_seconds / step_seconds))
     return stride, round(stride * step_seconds)
 
