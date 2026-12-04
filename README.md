@@ -1,6 +1,6 @@
 # Model Essence Extractor (MEssE)
 
-Training a AI model in-real-time while the km-scale ICON is running. 
+Training an AI model in-real-time while the km-scale ICON is running. 
 
 Currently, the model ([model.py](messe/reconstructor_forecaster/model.py)) is based on [FieldSpaceNN](https://github.com/FREVA-CLINT/FieldSpaceNN). The implementation includes [tokenizing ICON cells](messe/reconstructor_forecaster/icon_tokenizer.py), [reconstructor + forecaster](messe/reconstructor_forecaster/model.py) two-stage training ([trainer.py](messe/reconstructor_forecaster/trainer.py)), [forcing as conditioning](messe/reconstructor_forecaster/forcings.py), [key-value memory](messe/reconstructor_forecaster/kv_memory.py) for long-term dependencies, and [latent replay](messe/reconstructor_forecaster/latent_replay.py) for continual learning.
 
@@ -53,7 +53,7 @@ cd <root>/MEssE
 ```
 
 The script creates the experiment with ICON's mkexp and submits it. `KEY=VALUE` overrides mkexp
-settings, e.g. `jobs.run.time_limit=00:30:00`. Each monthly chunk submits the next one.
+settings, e.g. `jobs.run.time_limit=00:30:00`. Each monthly chunk submits the next one. The R2B8 run requires 32 A100 GPUs (4 nodes). 
 
 Everything goes to `ICON/build_dir/experiments/<EXP>/`:
 
