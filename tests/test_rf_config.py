@@ -13,7 +13,7 @@ from messe.reconstructor_forecaster.config import STATIC_FORCINGS, ForcingsConfi
 from messe.reconstructor_forecaster.trainer import OnlineReconstructorForecaster
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
-YEAR_CONFIG = CONFIG_DIR / "fieldspace_rf_r2b8_year.yaml"
+YEAR_CONFIG = CONFIG_DIR / "fieldspace_rf_r2b8_uas.yaml"
 RESTART_TEST_CONFIG = CONFIG_DIR / "fieldspace_rf_r2b8_restart_test.yaml"
 
 

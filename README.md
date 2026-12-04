@@ -13,7 +13,7 @@ A framework for pretraining surrogate AI models online for km-scale ICON simulat
 │   │   └── redistribution.py           # moves cells between ranks (one Alltoallv)
 │   ├── reconstructor_forecaster/       # the main model (RF)
 │   │   ├── plugin.py                   # the ComIn plugin: ICON's callbacks, logging, restart files
-│   │   ├── config.py                   # reads config/fieldspace_rf_r2b8_year.yaml
+│   │   ├── config.py                   # reads config/fieldspace_rf_r2b8_uas.yaml
 │   │   ├── icon_tokenizer.py           # ComIn cells <-> the patch's per-zoom levels
 │   │   ├── forcings.py                 # forcing columns of a patch and their normalization
 │   │   ├── model.py                    # reconstructor, forecaster and their frozen copy
@@ -26,13 +26,17 @@ A framework for pretraining surrogate AI models online for km-scale ICON simulat
 │   │   ├── unet/                       # UNet on HEALPix via YAC (plugin.py, model.py, healpix.py)
 │   │   └── jax/                        # JAX version, under development
 │   └── diagnostics/                    # decomposition probe plugin, RF GPU benchmark
-├── config/                             # RF configurations (YAML)
+├── config/
+│   ├── fieldspace_rf_r2b8_uas.yaml     # the RF model and training (MESSE_RF_CONFIG)
+│   ├── fieldspace_rf_r2b8_restart_test.yaml  # the same, model times scaled down, to test restarts
+│   ├── amip-aes_R2B8_gpu_uas.config    # mkexp experiment: months of 2020 in monthly chunks with restarts
+│   └── amip-aes_R2B8_gpu.config        # mkexp experiment: one short run, no restarts
 ├── tests/                              # pytest, CPU only
 ├── monitor/                            # web monitor of a run's log
 └── scripts/
     ├── build_env_gpu.sh                # builds ICON, ComIn, YAC and the python env
-    ├── amip-aes_R2B8_gpu.config        # mkexp experiment: AES R2B8 on GPUs with the plugin
-    └── run_icon_gpu.sh                 # creates the experiment with mkexp and submits it
+    ├── run_icon_gpu.sh                 # creates the experiment with mkexp and submits it
+    └── clean_restarts.sh               # removes old ICON restarts of an experiment
 ```
 Each `plugin.py` is run by ComIn by its path, given in the mkexp config as `comin_plugin_nml` `options` (ComIn 1.0).
 It imports everything else as `messe.*`, so MEssE must be installed in the Python env.
@@ -53,11 +57,11 @@ pip install --no-deps --no-build-isolation -e MEssE  # the package `messe` used 
 `build_env_gpu.sh` runs both installs if FieldSpaceNN sits next to MEssE.
 
 ## Run
-The experiment is made with ICON's mkexp from `scripts/amip-aes_R2B8_gpu.config`
+The experiment is made with ICON's mkexp from `config/amip-aes_R2B8_gpu.config`
 (standard experiment `amip-aes-R2B8` plus the plugin, its python env and the output stream):
 
 ```bash
-./scripts/run_icon_gpu.sh $ICON_DIR scripts/amip-aes_R2B8_gpu.config $COMIN_PLUGIN_PATH $LEVANTE_ACCOUNT $EXPERIMENT_NAME [NUM_NODES] [KEY=VALUE ...]
+./scripts/run_icon_gpu.sh $ICON_DIR config/amip-aes_R2B8_gpu.config $COMIN_PLUGIN_PATH $LEVANTE_ACCOUNT $EXPERIMENT_NAME [NUM_NODES] [KEY=VALUE ...]
 ```
 
 > `ICON_DIR` is the directory given to `build_env_gpu.sh` (with `src_code/`, `build_dir/`, `py_env/`)  
@@ -72,7 +76,7 @@ The python adapter of ComIn must be linked against the Python of `py_env` (confi
 The job log is `<LOG_DIR>/<EXPERIMENT_NAME>.run.<jobid>.log`, linked as
 `<SCRIPT_DIR>/<EXPERIMENT_NAME>.run.log`; ICON runs (and writes its output and the plugin's
 `saved_models/`) in `<WORK_DIR>/run_<start>-<end>/`. Print the directories with
-`getexp -k SCRIPT_DIR -k WORK_DIR -k LOG_DIR scripts/amip-aes_R2B8_gpu.config EXP_ID=$EXPERIMENT_NAME`
+`getexp -k SCRIPT_DIR -k WORK_DIR -k LOG_DIR config/amip-aes_R2B8_gpu.config EXP_ID=$EXPERIMENT_NAME`
 after `module use $ICON_DIR/src_code/icon-model/etc/Modules; module load icon-levante`.
 
 

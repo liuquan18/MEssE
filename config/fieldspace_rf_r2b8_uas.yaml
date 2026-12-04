@@ -1,4 +1,4 @@
-# One model year (2020) with monthly restarts: scripts/amip-aes_R2B8_gpu_year.config, EXPNAME FST_RF_R2B8_year.
+# Months of 2020 in monthly chunks with restarts: config/amip-aes_R2B8_gpu_uas.config, EXPNAME FST_RF_R2B8_year.
 # The runscript names this file in MESSE_RF_CONFIG; a copy goes to each run directory. Every key is required and
 # unknown keys stop the run at startup. Model times are in seconds; they become whole sample steps.
 #
