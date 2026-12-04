@@ -1,0 +1,59 @@
+# Restart test for the one-year run (EXPNAME FST_RF_R2B8_restart_test, 3 chunks of 3 h):
+# fieldspace_rf_r2b8_year.yaml with every model time scaled down (dry run, warm-ups and memory span ramp 1 h; skips
+# 30 min; replay and memory 2 h), so that at the first restart (03 UTC) replay and memory are full and the ramps
+# mid-way. The replay span does not grow.
+
+run:
+  icon_var: uas
+  sample_seconds: 600
+  dry_run_seconds: 3600
+  save_interval_seconds: 3600
+  log_seconds: 3600
+
+grid:
+  dir: /pool/data/ICON/grids/mpim
+  levels: [4, 6, 7, 8]
+  latent_level: 6
+
+forcings:
+  icon_fields: [ts_wtr, sic]
+
+blocks:
+  att_dim: 128
+  n_head_channels: 8
+  hidden_dim: 64
+  embed_dim: 8
+
+training:
+  grad_clip: 1.0
+
+reconstructor:
+  n_blocks: 2
+  latent_channels: 4
+  inner_channels: 8
+  ema_decay: 0.99
+  lr: 1.0e-3
+  lr_warmup_seconds: 3600
+
+forecaster:
+  n_blocks: 2
+  n_context: 2
+  lr: 2.0e-4
+  lr_warmup_seconds: 3600
+
+replay:
+  seconds: 7200
+  skip_seconds: 1800
+  batch: 10
+  span_seconds: 7200
+  span_start_seconds: 0
+  span_warmup_seconds: 0
+
+memory:
+  seconds: 7200
+  skip_seconds: 1800
+  topk: 32
+  gate_lr: 1.0e-2
+  gate_lr_warmup_seconds: 3600
+  initial_seconds: 3600
+  span_warmup_seconds: 3600

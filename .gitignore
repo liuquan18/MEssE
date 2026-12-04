@@ -180,6 +180,7 @@ environment/
 
 # output of ICON
 data/
+docs/
 
 # data in experiments
 experiment/

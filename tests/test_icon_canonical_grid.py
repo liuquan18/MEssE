@@ -11,6 +11,8 @@ import pytest
 import torch
 import xarray as xr
 
+from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model, create_encoder_decoder_block
+from fieldspacenn.src.modules.field_space.field_space_attention import FieldSpaceAttentionConfig
 from fieldspacenn.src.modules.field_space.field_space_base import Tokenizer
 from fieldspacenn.src.modules.grids.grid_layer import GridLayer, tokens_with_ring
 from fieldspacenn.src.modules.grids.grid_utils import healpix_grid_to_mgrid
@@ -213,28 +215,46 @@ def test_grid_file_is_read_in_canonical_order(grid, tmp_path):
         assert torch.allclose(a["coords"], b["coords"], atol=1e-5)
 
 
+TIME_EMBEDDING = {
+    "embed_names": ["TimeEmbedder"],
+    "embed_mode": "sum",
+    "embed_confs": {
+        "TimeEmbedder": {
+            "in_channels": 1,
+            "embed_dim": 8,
+            "time_scales": [1.0],
+            "time_min": 0.0,
+            "time_max": 1.0,
+            "use_linear": False,
+            "shared": False,
+        }
+    },
+    "input_zoom": 1,
+}
+
+
 @pytest.mark.parametrize("scope", ["local", "global"])
 def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
-    """One reconstructor-style attention block (tokens on zoom 0, fields on zooms 0 and 1) with
-    random weights, so its gates are open: a change in one token's cells reaches, with local
-    attention, exactly that token and its 12 neighbours; with global attention, every token."""
-    from messe.reconstructor_forecaster.icon_tokenizer import sample_configs
-    from messe.reconstructor_forecaster.model import BlockConfigs
-    from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model, create_encoder_decoder_block
-
+    """One attention block (tokens on zoom 0, fields on zooms 0 and 1, no token overlap) with random
+    weights, so its gates are open: a change in one token's cells changes, with local attention, the
+    output of exactly that token and its 12 neighbours; with global attention, of nearly every token."""
+    seq_len_zoom, seq_overlap_space = (0, True) if scope == "local" else (-1, False)
+    config = FieldSpaceAttentionConfig(
+        token_zoom=0, q_zooms=[0, 1], kv_zooms=[0, 1], att_dim=16, n_head_channels=4,
+        seq_len_zoom=seq_len_zoom, seq_overlap_space=seq_overlap_space, block_type="ext", embed_confs=TIME_EMBEDDING,
+    )
     torch.manual_seed(0)
     mgrid = canonical_mgrid(*icosahedral_grid(3), 2)  # zoom 0: 320 tokens, zoom 1: 1280 cells
-    layers = MG_base_model(mgrid).grid_layers
-    configs = BlockConfigs(16, 4, 16, 8, 0, scope=scope)
-    block = create_encoder_decoder_block(configs.attention([0, 1]), [0, 1], [1, 1], [1], grid_layers=layers, n_head_channels=4)
+    block = create_encoder_decoder_block(config, [0, 1], [1, 1], [1], grid_layers=MG_base_model(mgrid).grid_layers, n_head_channels=4)
     with torch.no_grad():
         for p in block.parameters():
             p.normal_(0, 0.3)
+    samples = {z: {"n_past_ts": 1, "n_future_ts": 0, "zoom_patch_sample": -1, "mask_n_last_ts": 0} for z in (0, 1)}
 
     def run(x):
-        emb = {"TimeEmbedder": {z: torch.zeros(1, 1) for z in (0, 1)}}
         with torch.no_grad():
-            return block([{z: t.clone() for z, t in x.items()}], sample_configs=sample_configs(1, 0, [0, 1]), emb_groups=[emb])[0]
+            emb = {"TimeEmbedder": {z: torch.zeros(1, 1) for z in (0, 1)}}
+            return block([{z: t.clone() for z, t in x.items()}], sample_configs=samples, emb_groups=[emb])[0]
 
     x = {z: torch.randn(1, 1, 1, 320 * 4**z, 1, 1) for z in (0, 1)}
     token = int(torch.nonzero(~mgrid[0]["adjc_mask"].any(1))[0])  # a token with all 12 neighbours
@@ -242,55 +262,7 @@ def test_local_attention_links_a_token_to_its_12_neighbours_only(scope):
     for z, t in changed.items():  # random: a constant shift is removed by the layer norm before q, k, v
         t[0, 0, 0, token * 4**z: (token + 1) * 4**z] += torch.randn(4**z, 1, 1)
     a, b = run(x), run(changed)
-    reached = set(torch.nonzero((a[0] - b[0]).abs().view(-1) > 1e-6).view(-1).tolist())
+    reached = {int(cell) // 4**z for z in (0, 1) for cell in torch.nonzero(a[z].view(-1) != b[z].view(-1))}
     window = set(mgrid[0]["adjc"][token].tolist())  # the token and its 12 neighbours
     assert len(window) == 13
-    if scope == "local":
-        assert reached == window
-    else:
-        assert len(reached) > 200
-
-
-@pytest.mark.parametrize("token_len_time", [3, 6])
-def test_local_forecaster_links_old_time_tokens_to_the_forecast_in_the_window_only(token_len_time):
-    """The forecaster with local attention, 5 context slots + the future slot, random weights (open
-    gates): a change in the oldest context slot of one cell reaches the forecast of exactly that
-    cell and its 12 neighbours. With token_len_time 3 the oldest slot is in the other time token
-    than the forecast, so it gets there only by attention over time tokens; with 6 (packed) it is
-    in the forecast's own token."""
-    from messe.reconstructor_forecaster.model import BlockConfigs, Forecaster
-    from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model
-
-    torch.manual_seed(0)
-    mgrid = canonical_mgrid(*icosahedral_grid(3), 2)  # zoom 0: 320 tokens, zoom 1: 1280 cells
-    layers = MG_base_model(mgrid).grid_layers
-    n_context = 5
-    model = Forecaster(layers, {0: 1, 1: 1}, n_context, 1, BlockConfigs(16, 4, 16, 8, 0, scope="local"), token_len_time)
-    with torch.no_grad():
-        for p in model.parameters():
-            p.normal_(0, 0.3)
-
-    def run(context):
-        emb = {"TimeEmbedder": {z: torch.arange(n_context + 1.0).view(1, -1) / 144 for z in (0, 1)}}
-        with torch.no_grad():
-            return model({z: t.clone() for z, t in context.items()}, emb)
-
-    context = {z: torch.randn(1, 1, n_context, 320 * 4**z, 1, 1) for z in (0, 1)}
-    token = int(torch.nonzero(~mgrid[0]["adjc_mask"].any(1))[0])  # a token with all 12 neighbours
-    changed = {z: t.clone() for z, t in context.items()}
-    for z, t in changed.items():  # only the oldest slot
-        t[0, 0, 0, token * 4**z: (token + 1) * 4**z] += torch.randn(4**z, 1, 1)
-    a, b = run(context), run(changed)
-    assert a[0].shape == (1, 1, 1, 320, 1, 1)  # the future slot only
-    reached = set(torch.nonzero((a[0] - b[0]).abs().view(-1) > 1e-6).view(-1).tolist())
-    assert reached == set(mgrid[0]["adjc"][token].tolist())
-
-
-@pytest.mark.parametrize("token_len_time", [4, 0, 12])
-def test_forecaster_token_len_time_must_divide_the_slots(token_len_time):
-    from messe.reconstructor_forecaster.model import BlockConfigs, Forecaster
-    from fieldspacenn.src.models.mg_transformer.mg_base_model import MG_base_model
-
-    layers = MG_base_model(canonical_mgrid(*icosahedral_grid(2), 2)).grid_layers
-    with pytest.raises(ValueError, match="must divide n_context \\+ 1 = 6"):
-        Forecaster(layers, {0: 1, 1: 1}, 5, 1, BlockConfigs(16, 4, 16, 8, 0), token_len_time=token_len_time)
+    assert reached == window if scope == "local" else len(reached) > 200

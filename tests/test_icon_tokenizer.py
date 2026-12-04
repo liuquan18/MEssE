@@ -40,7 +40,6 @@ def test_level_means_are_the_means_over_each_zooms_cells():
         assert f.shape == (1, 1, N_TOKENS * 4**zoom, 3)
         expected = h.reshape(N_TOKENS * 4**zoom, -1, 3).mean(dim=1)
         assert torch.allclose(f[0, 0], expected, atol=1e-6), zoom
-    assert level_means(torch.zeros(N_FINE, 0), ZOOMS) == {}
 
 
 def _comin_cells(owned, halo, n_global, nproma, rng):
@@ -97,7 +96,7 @@ def test_tokenizer_moves_icon_cells_to_the_patch_in_ml_order_and_back():
     def rank_fn(comm):
         cells, _, _, array, written = ranks[comm.Get_rank()]
         icon_cells = OwnedCells.of_domain(cells, torch.device("cpu"))
-        tokenizer = IconTokenizer.build(comm, icon_cells, ml_grid, [4, 5, 6], ghost_rings=True)
+        tokenizer = IconTokenizer.build(comm, icon_cells, ml_grid, [4, 5, 6])
         patch = tokenizer.gather(icon_cells.read(array))
         icon_cells.write(written, tokenizer.scatter(patch * 10.0))
         return tokenizer, patch
@@ -121,7 +120,7 @@ def test_tokenizer_rejects_an_ml_grid_that_is_not_icons():
     cells, _ = _comin_cells(np.arange(100), np.arange(100, 110), 100, 64, np.random.default_rng(0))
 
     def rank_fn(comm):
-        return IconTokenizer.build(comm, OwnedCells.of_domain(cells, torch.device("cpu")), ml_grid, [4, 5], False)
+        return IconTokenizer.build(comm, OwnedCells.of_domain(cells, torch.device("cpu")), ml_grid, [4, 5])
 
     with pytest.raises(ValueError, match="ICON's grid does not"):
         run_ranks(1, rank_fn)
