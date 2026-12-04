@@ -37,6 +37,12 @@ class ThreadComm:
     def allreduce(self, value):
         return sum(self._rendezvous(value))
 
+    def Allreduce(self, sendbuf, recvbuf):
+        recvbuf[...] = sum(self._rendezvous(np.array(sendbuf, copy=True)))
+
+    def Barrier(self):
+        self._rendezvous(None)
+
     def Allgather(self, sendbuf, recvbuf):
         sends = self._rendezvous(np.array(sendbuf, copy=True))
         for src in range(self.hub.size):

@@ -6,16 +6,20 @@ A framework for pretraining surrogate AI models online for km-scale ICON simulat
 .
 ├── pyproject.toml                      # installs the package `messe` (pip install -e .)
 ├── messe/
-│   ├── common/                         # used by more than one model
+│   ├── common_utils/                   # used by more than one model
 │   │   ├── icon_data.py                # ComIn arrays <-> tensors, MPI/DDP setup, ICON's clock
-│   │   ├── training.py                 # normalization from the dry run, checkpoints, log averaging
-│   │   └── nested_grid.py              # rank patches of the nested ICON grids, cell exchange
+│   │   ├── training.py                 # normalization from the dry run, ramps, state files, log averaging
+│   │   ├── nested_grid.py              # nested ICON grids and their rank patches
+│   │   └── redistribution.py           # moves cells between ranks (one Alltoallv)
 │   ├── reconstructor_forecaster/       # the main model (RF)
-│   │   ├── plugin.py                   # the ComIn plugin
-│   │   ├── model.py                    # reconstructor, forecaster, online trainer
-│   │   ├── config.py                   # reads config/*.yaml
-│   │   ├── kv_memory.py                # key/value memory of the forecaster
-│   │   └── forcings.py                 # TOA insolation, cell position
+│   │   ├── plugin.py                   # the ComIn plugin: ICON's callbacks, logging, restart files
+│   │   ├── config.py                   # reads config/fieldspace_rf_r2b8_year.yaml
+│   │   ├── icon_tokenizer.py           # ComIn cells <-> the patch's per-zoom levels
+│   │   ├── forcings.py                 # forcing columns of a patch and their normalization
+│   │   ├── model.py                    # reconstructor, forecaster and their frozen copy
+│   │   ├── kv_memory.py                # key/value memory of the last forecaster block
+│   │   ├── latent_replay.py            # replay of past latent windows for the forecaster
+│   │   └── trainer.py                  # one online update: losses, optimizer, LR ramps
 │   ├── other_models/
 │   │   ├── autoencoder/                # one-stage FieldSpace autoencoder (plugin.py, model.py)
 │   │   ├── gnn/                        # GNN on the ICON native grid (plugin.py, model.py, graph.py)

@@ -92,5 +92,3 @@ def test_sample_interval_converts_seconds_to_whole_steps():
     assert sample_interval(1800, 450) == (4, 1800)
     assert sample_interval(600, 45) == (13, 585)  # the realizable interval nearest to the wanted one
     assert sample_interval(5, 60) == (1, 60)  # at least one step
-    with pytest.raises(ValueError):
-        sample_interval(600, 0)

@@ -1,12 +1,15 @@
-"""Forcings that are not read from ICON's memory every sample step: the TOA insolation,
-computed from the model time, and the static forcings, built once."""
+"""The forcings of a patch, one column each, per cell: ICON's fields of the sample step, the TOA insolation
+of a model time, and the statics (`config.STATIC_FORCINGS`). Each column is normalized by one mean/std
+over the globe, fixed at the first training step."""
 
 import datetime
 
 import numpy as np
 import torch
+from fieldspacenn.src.data.normalizer import MeanStdNormalizer
 
-from messe.reconstructor_forecaster.icon_tokenizer import IconTokenizer
+from messe.reconstructor_forecaster.config import ForcingsConfig
+from messe.reconstructor_forecaster.icon_tokenizer import ForcingLevels, IconTokenizer
 
 
 def toa_insolation(unix_seconds: float, lon: torch.Tensor, lat: torch.Tensor, tsi: float = 1361.0) -> torch.Tensor:
@@ -35,15 +38,65 @@ def cell_position(lon: torch.Tensor, lat: torch.Tensor) -> torch.Tensor:
     return torch.stack([torch.cos(lat) * torch.cos(lon), torch.cos(lat) * torch.sin(lon), torch.sin(lat)], dim=1)
 
 
-def static_forcings(names: list[str], tokenizer: IconTokenizer, surface_height: torch.Tensor) -> torch.Tensor:
-    """Collective: (n_cells, columns) of the patch, the statics ``names`` in order (columns:
-    `config.STATIC_COLUMNS`). ``surface_height``: (n_owned, 1) of the owned cells, the lowest
-    level of ``domain.cells.hhl``."""
+def static_forcings(tokenizer: IconTokenizer, surface_height: torch.Tensor) -> torch.Tensor:
+    """Collective: (n_cells, 6) of the patch: ICON's surface height, the position, and the direction from
+    the backbone cell's centre to its corner A. ``surface_height``: (n_owned, 1) of the owned ICON cells,
+    the lowest level of ``domain.cells.hhl``."""
     device = surface_height.device
     lon, lat = tokenizer.mgrids[-1]["coords"].to(device).T
-    build = {
-        "orography": lambda: tokenizer.gather(surface_height),
-        "position": lambda: cell_position(lon, lat).float(),
-        "orientation": lambda: tokenizer.per_cell(tokenizer.mgrids[0]["frame_direction"].to(device)),
-    }
-    return torch.cat([torch.empty(tokenizer.n_cells, 0, device=device), *(build[name]() for name in names)], dim=1)
+    orientation = tokenizer.per_cell(tokenizer.mgrids[0]["frame_direction"].to(device))
+    return torch.cat([tokenizer.gather(surface_height), cell_position(lon, lat).float(), orientation], dim=1)
+
+
+def global_mean_std(comm, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Collective: the mean and std of every column over the ``rows`` of all ranks."""
+    rows = rows.double()
+    sums = torch.stack([rows.sum(dim=0), rows.square().sum(dim=0)]).cpu().numpy()
+    total = np.empty_like(sums)
+    comm.Allreduce(sums, total)
+    mean, mean_square = torch.from_numpy(total).to(rows.device) / comm.allreduce(len(rows))
+    return mean.float(), (mean_square - mean**2).clamp(min=1e-12).sqrt().float()
+
+
+class Forcings:
+    """The forcing columns of ``tokenizer``'s patch (``config.names``) and their normalization."""
+
+    def __init__(self, config: ForcingsConfig, comm, tokenizer: IconTokenizer, surface_height: torch.Tensor):
+        """Collective. ``surface_height``: as for `static_forcings`."""
+        self.names, self.comm, self.tokenizer = config.names, comm, tokenizer
+        self.lon, self.lat = tokenizer.mgrids[-1]["coords"].to(surface_height.device).T
+        self.static = static_forcings(tokenizer, surface_height)
+        self.mean = self.std = None  # per column, fixed by `fit`
+
+    @property
+    def fitted(self) -> bool:
+        return self.mean is not None
+
+    def columns(self, seconds: float, icon_fields: torch.Tensor) -> torch.Tensor:
+        """(n_cells, n_forcings) at ``seconds``. ``icon_fields``, ICON's own (n_cells, k), are only known now."""
+        insolation = toa_insolation(seconds, self.lon, self.lat)[:, None]
+        return torch.cat([icon_fields, insolation, self.static], dim=1)
+
+    def fit(self, columns: torch.Tensor) -> None:
+        """Collective: one mean/std per column over the globe, from the patches' own cells."""
+        self.mean, self.std = global_mean_std(self.comm, columns[: self.tokenizer.n_owned_cells])
+        if flat := [name for name, m, s in zip(self.names, self.mean.tolist(), self.std.tolist()) if s <= 1e-6 * (1 + abs(m))]:
+            raise RuntimeError(f"forcings without spread over the globe, read wrongly? {flat}; {self.summary()}")
+
+    def levels(self, seconds: float, icon_fields: torch.Tensor) -> ForcingLevels:
+        """The normalized columns at ``seconds``, as means over each zoom's cells."""
+        normalizer = MeanStdNormalizer({"mean": self.mean, "std": self.std}, {})
+        return self.tokenizer.means(normalizer.normalize(self.columns(seconds, icon_fields)))
+
+    def summary(self) -> str:
+        columns = zip(self.names, self.mean.tolist(), self.std.tolist(), strict=True)
+        return "forcings (mean±std over all cells): " + " ".join(f"{n}={m:.4g}±{s:.4g}" for n, m, s in columns)
+
+    def state_dict(self) -> dict:
+        """The names and normalization of the columns; mean and std are None before `fit`."""
+        return {"forcings": self.names, "forcing_mean": self.mean, "forcing_std": self.std}
+
+    def load_state_dict(self, state: dict) -> None:
+        if state["forcings"] != self.names:
+            raise RuntimeError(f"the state has the forcings {state['forcings']}, the config {self.names}")
+        self.mean, self.std = state["forcing_mean"], state["forcing_std"]

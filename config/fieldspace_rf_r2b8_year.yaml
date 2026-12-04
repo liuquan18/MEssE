@@ -1,70 +1,67 @@
 # One model year (2020) with monthly restarts: scripts/amip-aes_R2B8_gpu_year.config, EXPNAME FST_RF_R2B8_year.
-# fieldspace_rf_r2b8_kv_memory_ramp.yaml with a 5-day dry run and every warm-up and skip at 5 days (user
-# decision, 2026-12-02: learn slowly and see more weather first); the memory span ramp stays at 30 days.
-# Timeline: dry run Jan 1-5, training from Jan 6, memory entries stored from Jan 11, span 10 days by ~Feb 10.
-# Replay (2026-12-03, user decision): the same memory as 10 days of latents, in chunks of 3 steps; from 30 days
-# after the dry run the chunks spread over a span growing linearly to 30 days within another 30 days.
-# The runscript points to a config file with MESSE_RF_CONFIG. Every key is required and unknown keys stop the
-# run at startup. A copy goes to each run directory.
+# The runscript names this file in MESSE_RF_CONFIG; a copy goes to each run directory. Every key is required and
+# unknown keys stop the run at startup. Model times are in seconds; they become whole sample steps.
+#
+# Timeline: dry run Jan 1-10, training from Jan 11. Replay chunks and memory entries are stored from Jan 16. The
+# replay span grows from 10 to 30 days between Feb 10 and Mar 11; the memory span from 1 to 10 days over the first
+# 30 days of updates that read the memory.
+#
+# Fixed in the code: the forcings are the ICON fields below, then the TOA insolation (computed), orography (ICON's
+# surface height), cell position and orientation; the reconstructor gets all of them but the insolation, and no
+# clock (job 28418236). Every attention block is local: a token, one R2B4 cell with the ring of cells touching it,
+# attends to itself and its 12 neighbours. A patch also holds the R2B4 cells of other ranks that touch its own.
 
 run:
-  icon_var: uas                  # AES 10 m zonal wind (u_10m in NWP)
+  icon_var: uas                  # AES 10 m zonal wind
   sample_seconds: 600            # forecast lead and context spacing; rounded to whole ICON steps
   dry_run_seconds: 864000        # per-cell mean/std of the field: 10 days
-  save_interval_seconds: 86400
+  save_interval_seconds: 86400   # the latest weights, for offline use (restart states come with ICON's restarts)
   log_seconds: 3600              # one log line, the mean over its sample steps
 
 grid:
   dir: /pool/data/ICON/grids/mpim   # Earth_IcosS_* files, nested at every level
   levels: [4, 6, 7, 8]           # R2B levels, backbone first; the last must be ICON's grid
   latent_level: 6                # each residual level finer than this is folded into the next coarser one
-  ghost_rings: 1                 # a patch also holds the R2B4 cells of other ranks that touch its own
 
-forcings:                        # condition the blocks, not compressed; one global mean/std each
+forcings:                        # condition every block, not compressed; one global mean/std each
   icon_fields: [ts_wtr, sic]     # SST (water tile) and sea ice from ICON's GPU memory, each sample step
-  insolation: true               # TOA incoming shortwave, computed from time and cell centres
-  statics: [orography, position, orientation]   # never change: orography = ICON's surface height (domain.cells.hhl), position, orientation
-  reconstructor: [ts_wtr, sic, orography, cos_lat_cos_lon, cos_lat_sin_lon, sin_lat, frame_north, frame_east]   # no clock: job 28418236; the forecaster gets all of them
 
 blocks:                          # every attention and compress block of both models
   att_dim: 128
-  n_head_channels: 8
+  n_head_channels: 8             # channels per head: 16 heads
   hidden_dim: 64                 # MLP of the compress/decompress layers
   embed_dim: 8                   # time embedding and each cell's forcing embedding; at least 6
 
 training:
-  grad_clip: 1.0                 # per model
+  grad_clip: 1.0                 # per param group
 
 reconstructor:
   n_blocks: 2                    # attention blocks before and after each compression stage
   latent_channels: 4             # at latent_level: 1 + 16 x 4 = 65 values per 256 R2B8 values
-  inner_channels: 8              # at the levels in between (R2B7'); does not change the latent size of compressed states
-  time_input: false              # false: a constant time, no clock
-  token_overlap_space: true      # a token also sees the cells that touch it from outside
-  attention: local               # global: all tokens of the patch; local: itself + its 12 neighbouring R2B4 cells
+  inner_channels: 8              # at the levels in between (R2B7')
   ema_decay: 0.99                # frozen copy: encodes every latent, decodes every forecast
   lr: 1.0e-3
-  lr_warmup_seconds: 432000      # linear ramp from the first update, 720 updates at 600 s (5 days)
-
+  lr_warmup_seconds: 432000      # linear ramp from the first update: 720 updates (5 days)
 
 forecaster:
   n_blocks: 2                    # FieldSpaceNN attention blocks; the last one reads the memory
-  n_context: 2                   # frozen latents in the token: 20 min at 600 s
-  token_len_time: 3              # n_context + 1: one time token (the memory needs this)
-  token_overlap_space: true      # a token also holds the ring of cells touching it: R2B4 12, r6 30 per slot
-  attention: local               # global: all tokens of the patch; local: itself + its 12 neighbouring R2B4 cells
+  n_context: 2                   # frozen latents in a token, plus the forecast slot: 20 min
   lr: 2.0e-4
-  lr_warmup_seconds: 432000      # linear ramp from the first update, 720 updates at 600 s (5 days)
-  replay_seconds: 864000         # latents kept: chunks of n_context + 1 steps back to back over 10 days; 0 = off
-  replay_skip_seconds: 432000    # chunks touching the first 5 days after the dry run are never stored
-  replay_batch: 10               # chunks drawn per update, on top of the live window
-  replay_span_seconds: 2592000   # span the chunks spread over in the end: 30 days, one chunk per ~90 min
-  replay_span_start_seconds: 2592000  # 30 days after the dry run the span starts to grow
-  replay_span_warmup_seconds: 2592000 # linear growth from 10 to 30 days over 30 days
-  memory_seconds: 864000         # memory searched before each window's context once ramped: 10 days; 0 = off
-  memory_skip_seconds: 432000    # updates in the first 5 days after the dry run are not stored, as for replay
-  memory_topk: 32                # entries read per cell and head
-  memory_gate_lr: 1.0e-2         # learning rate of the memory gates and score scales
-  memory_gate_lr_warmup_seconds: 432000  # linear ramp over the first 720 updates that read the memory (5 days)
-  memory_initial_seconds: 86400  # span read by the first update that reads the memory: 1 day
-  memory_span_warmup_seconds: 2592000  # linear ramp to memory_seconds over 4,320 updates that read the memory (30 days)
+  lr_warmup_seconds: 432000      # linear ramp from the first update: 720 updates (5 days)
+
+replay:                          # chunks of n_context + 1 sample steps, one window each
+  seconds: 864000                # latents kept: as many as 10 days, back to back at first
+  skip_seconds: 432000           # chunks touching the first 5 days after the dry run are never stored
+  batch: 10                      # chunks drawn per update, on top of the live window
+  span_seconds: 2592000          # span the chunks spread over in the end: 30 days, one chunk per ~90 min
+  span_start_seconds: 2592000    # 30 days after the dry run the span starts to grow
+  span_warmup_seconds: 2592000   # linear growth from 10 to 30 days over 30 days
+
+memory:                          # key/value memory of the last forecaster block, read by the live window only
+  seconds: 864000                # span searched before a window's context once widened: 10 days
+  skip_seconds: 432000           # updates in the first 5 days after the dry run are not stored
+  topk: 32                       # entries read per cell and head
+  gate_lr: 1.0e-2                # learning rate of the gates and score scales
+  gate_lr_warmup_seconds: 432000 # linear ramp over the first 720 updates that read the memory (5 days)
+  initial_seconds: 86400         # span read by the first update that reads the memory: 1 day
+  span_warmup_seconds: 2592000   # linear ramp to `seconds` over 4,320 updates that read the memory (30 days)
