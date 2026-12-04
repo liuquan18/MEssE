@@ -1,12 +1,8 @@
 # Model Essence Extractor (MEssE)
 
-Trains an AI emulator **online**, inside a running km-scale ICON simulation: a ComIn plugin takes
-ICON's fields from GPU memory at every sample step, trains a FieldSpaceNN model on them, and writes
-its forecast back into ICON. No training data is written to disk.
+Training a AI model in-real-time while the km-scale ICON is running. 
 
-The model (`messe/reconstructor_forecaster`) has a **reconstructor**, an autoencoder that compresses
-the field on ICON's native grid, and a **forecaster** that predicts the next latent state, helped by a
-replay buffer and a key/value memory of earlier states.
+Currently, the model ([model.py](messe/reconstructor_forecaster/model.py)) is based on [FieldSpaceNN](https://github.com/FREVA-CLINT/FieldSpaceNN). The implementation includes [tokenizing ICON cells](messe/reconstructor_forecaster/icon_tokenizer.py), [reconstructor + forecaster](messe/reconstructor_forecaster/model.py) two-stage training ([trainer.py](messe/reconstructor_forecaster/trainer.py)), [forcing as conditioning](messe/reconstructor_forecaster/forcings.py), [key-value memory](messe/reconstructor_forecaster/kv_memory.py) for long-term dependencies, and [latent replay](messe/reconstructor_forecaster/latent_replay.py) for continual learning.
 
 # Layout
 
